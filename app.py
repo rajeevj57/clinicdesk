@@ -716,6 +716,36 @@ def account_settings():
     return render_page(body)
 
 
+@app.route('/queue/quick-add/<int:patient_id>', methods=['POST'])
+@login_required
+def quick_add_to_queue(patient_id):
+    """Adds an existing patient to today's walk-in queue in 1 click without duplicate entries."""
+    db = get_db()
+    uid = session['user_id']
+    today_str = str(date.today())
+    try:
+        existing = (
+            db.table('appointments')
+            .select('id')
+            .eq('user_id', uid)
+            .eq('patient_id', patient_id)
+            .eq('appointment_date', today_str)
+            .in_('status', ['Waiting', 'In Consultation'])
+            .execute()
+        )
+        if not existing.data:
+            db.table('appointments').insert({
+                "user_id": uid,
+                "patient_id": patient_id,
+                "appointment_date": today_str,
+                "time_slot": "Walk-In",
+                "status": "Waiting"
+            }).execute()
+        return redirect(url_for('index', queued='1'))
+    except Exception:
+        return redirect(url_for('index'))
+
+
 @app.route('/')
 @login_required
 def index():
@@ -726,6 +756,7 @@ def index():
     role_mode = session.get('role_mode', 'doctor')
     pin_error = request.args.get('pin_error')
     pin_saved = request.args.get('pin_saved')
+    queued_ok = request.args.get('queued')
 
     try:
         p_res = db.table('patients').select('id', count='exact').eq('user_id', uid).execute()
@@ -844,7 +875,12 @@ def index():
                 <td>{p['phone']}</td>
                 <td>{abha_badge}</td>
                 <td>{p.get('age', 'N/A')}</td>
-                <td><a href="/patient/{p['id']}" class="btn btn-sm btn-outline-primary">View Profile</a></td>
+                <td class="text-end">
+                    <form method="POST" action="/queue/quick-add/{p['id']}" class="d-inline me-1">
+                        <button type="submit" class="btn btn-sm btn-success">+ Queue</button>
+                    </form>
+                    <a href="/patient/{p['id']}" class="btn btn-sm btn-outline-primary">View Profile</a>
+                </td>
             </tr>
             """
     else:
@@ -919,6 +955,8 @@ def index():
         alert_banner = '<div class="alert alert-danger py-2">❌ Please enter a valid 4-digit numeric PIN.</div>'
     elif pin_saved == '1':
         alert_banner = '<div class="alert alert-success py-2">✅ Doctor PIN updated successfully!</div>'
+    elif queued_ok == '1':
+        alert_banner = '<div class="alert alert-success py-2">✅ Patient added to Today\'s Waiting Queue!</div>'
 
     body = f"""
     <div class="row mb-3">
@@ -992,7 +1030,7 @@ def index():
                                 <th>Phone</th>
                                 <th>ABHA ID</th>
                                 <th>Age</th>
-                                <th>Action</th>
+                                <th class="text-end">Action</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -1491,6 +1529,17 @@ def register_patient():
 
             if response.data:
                 patient_id = response.data[0]['id']
+                if request.form.get('add_to_queue') == '1':
+                    try:
+                        db.table('appointments').insert({
+                            "user_id": uid,
+                            "patient_id": patient_id,
+                            "appointment_date": str(date.today()),
+                            "time_slot": "Walk-In",
+                            "status": "Waiting"
+                        }).execute()
+                    except Exception:
+                        pass
                 return redirect(url_for('patient_profile', patient_id=patient_id))
         except Exception as e:
             error = f"Error registering patient: {str(e)}"
@@ -1528,6 +1577,12 @@ def register_patient():
                                 <option value="Other">Other</option>
                             </select>
                         </div>
+                    </div>
+                    <div class="form-check mb-3 p-3 bg-light rounded border">
+                        <input class="form-check-input ms-0 me-2" type="checkbox" name="add_to_queue" id="add_to_queue" value="1" checked>
+                        <label class="form-check-label fw-semibold text-success" for="add_to_queue">
+                            📅 Add to Today's Walk-In Doctor Queue immediately
+                        </label>
                     </div>
                     <button type="submit" class="btn btn-primary w-100">Save & Continue</button>
                 </form>
@@ -1569,7 +1624,12 @@ def search_patients():
                 <td><span class="badge bg-light text-dark border">{abha_val}</span></td>
                 <td>{p.get('age', '')}</td>
                 <td>{p.get('gender', '')}</td>
-                <td><a href="/patient/{p['id']}" class="btn btn-sm btn-outline-primary">View Profile</a></td>
+                <td class="text-end">
+                    <form method="POST" action="/queue/quick-add/{p['id']}" class="d-inline me-1">
+                        <button type="submit" class="btn btn-sm btn-success">+ Queue</button>
+                    </form>
+                    <a href="/patient/{p['id']}" class="btn btn-sm btn-outline-primary">View Profile</a>
+                </td>
             </tr>
             """
     else:
@@ -1593,7 +1653,7 @@ def search_patients():
                                 <th>ABHA ID</th>
                                 <th>Age</th>
                                 <th>Gender</th>
-                                <th>Action</th>
+                                <th class="text-end">Action</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -2112,6 +2172,11 @@ def log_visit(patient_id):
                         "prescription_url": public_url,
                         "document_type": document_type
                     }).execute()
+
+            try:
+                db.table('appointments').update({"status": "Completed"}).eq('user_id', uid).eq('patient_id', patient_id).eq('appointment_date', str(date.today())).in_('status', ['Waiting', 'In Consultation']).execute()
+            except Exception:
+                pass
 
             return redirect(url_for('patient_profile', patient_id=patient_id))
         except Exception as e:
