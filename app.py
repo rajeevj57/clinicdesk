@@ -2124,23 +2124,28 @@ def log_visit(patient_id):
         if rx_block:
             notes = f"{rx_block}\n\n{notes}".strip() if notes else rx_block
 
-        valid_files = [f for f in files if f and f.filename != '']
+        doc_types_list = request.form.getlist('file_doc_type[]')
+        valid_files = []
+        for idx_f, f in enumerate(files):
+            if f and f.filename != '':
+                f_doc_type = doc_types_list[idx_f] if idx_f < len(doc_types_list) else document_type
+                valid_files.append((f, f_doc_type))
 
         try:
             processed_files = []
             ai_summaries = []
 
-            for idx, file in enumerate(valid_files, 1):
+            for idx, (file, f_doc_type) in enumerate(valid_files, 1):
                 raw_bytes = file.read()
                 raw_mime = file.content_type or 'image/jpeg'
                 file_bytes, mime_type = compress_image_for_ocr(raw_bytes, raw_mime)
-                processed_files.append((idx, file.filename, file_bytes, mime_type))
+                processed_files.append((idx, file.filename, file_bytes, mime_type, f_doc_type))
 
                 if use_ai_ocr and file_bytes:
-                    ai_diag, ai_notes = extract_medical_file_with_ai(file_bytes, mime_type, document_type)
+                    ai_diag, ai_notes = extract_medical_file_with_ai(file_bytes, mime_type, f_doc_type)
                     if not diagnosis:
                         diagnosis = ai_diag
-                    label = f"Report #{idx} ({file.filename})" if len(valid_files) > 1 else "AI OCR Extracted Report"
+                    label = f"{f_doc_type} #{idx} ({file.filename})" if len(valid_files) > 1 else f"AI OCR Extracted {f_doc_type}"
                     ai_summaries.append(f"--- {label} ---\n{ai_notes}")
 
             if ai_summaries:
@@ -2158,7 +2163,7 @@ def log_visit(patient_id):
 
             if v_res.data and processed_files:
                 visit_id = v_res.data[0]['id']
-                for idx, orig_name, file_bytes, mime_type in processed_files:
+                for idx, orig_name, file_bytes, mime_type, f_doc_type in processed_files:
                     filename = secure_filename(orig_name) or f"scan_{idx}.jpg"
                     file_path = f"visit_{visit_id}_{int(time.time())}_{idx}_{filename}"
 
@@ -2170,7 +2175,7 @@ def log_visit(patient_id):
                     db.table('prescriptions').insert({
                         "visit_id": visit_id,
                         "prescription_url": public_url,
-                        "document_type": document_type
+                        "document_type": f_doc_type
                     }).execute()
 
             try:
@@ -2260,21 +2265,28 @@ def log_visit(patient_id):
                         <textarea name="notes" class="form-control" rows="2" placeholder="Add custom notes or leave for AI extraction..."></textarea>
                     </div>
 
-                    <div class="mb-3">
-                        <label class="form-label">Primary Document Type</label>
-                        <select name="document_type" class="form-select">
-                            <option value="Prescription">Prescription</option>
-                            <option value="Lab Report">Blood / Lab Report</option>
-                            <option value="Ultrasound">Ultrasound / Echo</option>
-                            <option value="X-Ray">X-Ray / Bone Scan</option>
-                            <option value="MRI">MRI / CT Scan</option>
-                        </select>
-                        <div class="form-text">Selecting X-Ray, Ultrasound, or MRI automatically adds a preliminary radiologist verification reminder.</div>
-                    </div>
-                    <div class="mb-3">
-                        <label class="form-label">Upload One or Multiple Scan Images / PDF Reports</label>
-                        <input type="file" name="prescription_files" id="prescription_files" class="form-control" accept="image/*,.pdf" multiple>
-                        <div class="form-text">Select all reports for this visit together (hold <strong>Ctrl</strong> on PC or tap multiple photos on phone). You can also add more reports later from the visit card.</div>
+                    <div class="card bg-light border-secondary-subtle mb-3 p-3">
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <span class="fw-bold text-dark">📎 Upload Prescriptions, Lab Reports & Scans</span>
+                            <button type="button" class="btn btn-sm btn-outline-success fw-semibold" onclick="addFileRow()">+ Add Another File</button>
+                        </div>
+                        <div id="fileRowsContainer">
+                            <div class="row g-2 mb-2 file-upload-row align-items-center">
+                                <div class="col-md-4">
+                                    <select name="file_doc_type[]" class="form-select form-select-sm">
+                                        <option value="Prescription">Prescription</option>
+                                        <option value="Lab Report">Blood / Lab Report</option>
+                                        <option value="Ultrasound">Ultrasound / Echo</option>
+                                        <option value="X-Ray">X-Ray / Bone Scan</option>
+                                        <option value="MRI">MRI / CT Scan</option>
+                                    </select>
+                                </div>
+                                <div class="col-md-8">
+                                    <input type="file" name="prescription_files" class="form-control form-control-sm" accept="image/*,.pdf" multiple>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="form-text">Click <strong>+ Add Another File</strong> to attach 2, 3, or more reports one by one (or select multiple at once). Selecting X-Ray, Ultrasound, or MRI adds a radiologist verification note.</div>
                         <div class="form-check mt-2">
                             <input class="form-check-input" type="checkbox" name="use_ai_ocr" id="use_ai_ocr" value="1" checked>
                             <label class="form-check-label fw-semibold text-success" for="use_ai_ocr">
@@ -2308,6 +2320,13 @@ def log_visit(patient_id):
             clone.querySelectorAll('input').forEach(inp => {{
                 inp.value = inp.name === 'med_duration[]' ? '5 Days' : '';
             }});
+            container.appendChild(clone);
+        }}
+        function addFileRow() {{
+            const container = document.getElementById('fileRowsContainer');
+            const firstRow = container.querySelector('.file-upload-row');
+            const clone = firstRow.cloneNode(true);
+            clone.querySelector('input[type="file"]').value = '';
             container.appendChild(clone);
         }}
     </script>
