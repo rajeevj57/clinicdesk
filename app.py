@@ -187,7 +187,14 @@ def extract_medical_file_with_ai(file_bytes, mime_type, document_type="Prescript
                     parts = text.split("NOTES:")
                     diag_part = parts[0].replace("DIAGNOSIS:", "").strip()
                     if diag_part:
-                        diagnosis = diag_part[:100]
+                        clean_items = [
+                            re.sub(r'^[\*\-\•\#\s]+', '', line).replace('**', '').replace('*', '').strip()
+                            for line in diag_part.splitlines()
+                            if line.strip()
+                        ]
+                        clean_diag = ", ".join([item for item in clean_items if item])
+                        if clean_diag:
+                            diagnosis = clean_diag[:97] + "..." if len(clean_diag) > 100 else clean_diag
                     notes = parts[1].strip()
 
                 notes = clean_markdown_for_chart(notes)
