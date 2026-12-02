@@ -123,8 +123,23 @@ def clean_markdown_for_chart(text):
     return "\n".join(cleaned_lines).strip()
 
 
+def render_diagnosis_badges(raw_diag):
+    """Renders ABNORMAL findings as red alert badges and normal conditions as blue badges."""
+    if not raw_diag:
+        return ""
+    badges = ""
+    for part in str(raw_diag).split('|'):
+        p_clean = part.strip()
+        if p_clean:
+            if 'ABNORMAL' in p_clean.upper():
+                badges += f'<span class="badge bg-danger text-white me-1">⚠️ {p_clean}</span>'
+            else:
+                badges += f'<span class="badge bg-info text-dark me-1">{p_clean}</span>'
+    return badges
+
+
 def extract_medical_file_with_ai(file_bytes, mime_type, document_type="Prescription"):
-    """Scan-aware medical OCR with radiology observation disclaimer for imaging scans."""
+    """Scan-aware medical OCR with radiology observation disclaimer and abnormal value alerts."""
     api_key = get_active_gemini_key()
     if not api_key:
         return "AI API Key not configured.", "OCR skipped. Please verify GEMINI_API_KEY in server environment."
@@ -138,14 +153,14 @@ def extract_medical_file_with_ai(file_bytes, mime_type, document_type="Prescript
         prompt_text = (
             f"You are assisting a physician reviewing a {document_type} image or report. "
             "Extract visible anatomical observations, printed film labels, measurements, or report text strictly in two sections:\n"
-            "DIAGNOSIS: [Scan region / suspected finding or impression]\n"
-            "NOTES: [Detailed visual observations, measurements, and printed text clearly]"
+            "DIAGNOSIS: [If abnormal findings exist, write 'ABNORMAL: <key finding> | <scan region/impression>', otherwise write '<scan region/impression>']\n"
+            "NOTES: [Detailed visual observations, measurements (prefix abnormal findings with '⚠️ ABNORMAL:'), and printed text clearly]"
         )
     else:
         prompt_text = (
             f"Extract the medical details from this {document_type} strictly in two sections:\n"
-            "DIAGNOSIS: [Suspected condition, symptoms, or test names]\n"
-            "NOTES: [All medications, dosages, lab values, and doctor instructions clearly]"
+            "DIAGNOSIS: [If any lab value or finding is out of reference range/abnormal, start with 'ABNORMAL: <abnormal items> | ' followed by conditions/tests separated by commas; otherwise list conditions/tests separated by commas]\n"
+            "NOTES: [All medications, dosages, lab values (prefix out-of-range values with '⚠️ ABNORMAL:'), and doctor instructions clearly]"
         )
 
     headers = {
@@ -1719,6 +1734,7 @@ def patient_profile(patient_id):
             fee = v.get('consultation_fee', 0)
             pay_status = v.get('payment_status', 'Paid')
             pay_badge = "bg-success" if pay_status == "Paid" else "bg-warning text-dark"
+            diag_badges = render_diagnosis_badges(v.get('diagnosis_tags', ''))
 
             rx_list = v.get('prescriptions') or []
             rx_section = render_attachments_gallery(rx_list, max_height="140px", show_large_link=False)
@@ -1731,7 +1747,7 @@ def patient_profile(patient_id):
                         <div>
                             <span class="badge bg-dark me-1">Fee: ₹{fee}</span>
                             <span class="badge {pay_badge} me-2">{pay_status}</span>
-                            <span class="badge bg-info text-dark">{v.get('diagnosis_tags', '')}</span>
+                            {diag_badges}
                         </div>
                     </div>
                     <p class="mt-2 mb-2" style="white-space: pre-line;"><strong>Notes & Rx:</strong> {v.get('notes', 'No notes recorded.')}</p>
@@ -1837,6 +1853,8 @@ def add_report_to_visit(visit_id):
                         ai_diag, ai_notes = extract_medical_file_with_ai(file_bytes, mime_type, document_type)
                         if not existing_diag or existing_diag == "General Consultation":
                             existing_diag = ai_diag
+                        elif 'ABNORMAL' in ai_diag.upper() and 'ABNORMAL' not in existing_diag.upper():
+                            existing_diag = f"{ai_diag} | {existing_diag}"[:100]
                         appended_notes.append(f"--- Additional {document_type} (#{idx}: {file.filename}) ---\n{ai_notes}")
 
                     filename = secure_filename(file.filename) or f"report_{idx}.jpg"
@@ -1928,15 +1946,16 @@ def public_patient_share(patient_id, token):
     if visits:
         for v in visits:
             visit_date = v.get('visit_date', v.get('created_at', ''))[:10]
+            diag_badges = render_diagnosis_badges(v.get('diagnosis_tags', 'Consultation'))
             rx_list = v.get('prescriptions') or []
             rx_section = render_attachments_gallery(rx_list, max_height="200px", show_large_link=True)
 
             visit_cards += f"""
             <div class="card shadow-sm mb-3">
                 <div class="card-body">
-                    <div class="d-flex justify-content-between align-items-center">
+                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
                         <h6 class="text-primary fw-bold mb-0">Consultation Date: {visit_date}</h6>
-                        <span class="badge bg-info text-dark">{v.get('diagnosis_tags', 'Consultation')}</span>
+                        <div>{diag_badges}</div>
                     </div>
                     <p class="mt-2 mb-2" style="white-space: pre-line;"><strong>Clinical Summary & Prescription:</strong> {v.get('notes', 'No notes recorded.')}</p>
                     {rx_section}
@@ -2189,6 +2208,8 @@ def log_visit(patient_id):
                     ai_diag, ai_notes = extract_medical_file_with_ai(file_bytes, mime_type, f_doc_type)
                     if not diagnosis:
                         diagnosis = ai_diag
+                    elif 'ABNORMAL' in ai_diag.upper() and 'ABNORMAL' not in diagnosis.upper():
+                        diagnosis = f"{ai_diag} | {diagnosis}"[:100]
                     label = f"{f_doc_type} #{idx} ({file.filename})" if len(valid_files) > 1 else f"AI OCR Extracted {f_doc_type}"
                     ai_summaries.append(f"--- {label} ---\n{ai_notes}")
 
