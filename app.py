@@ -1,6 +1,7 @@
 import os
 import re
 import io
+import json
 import time
 import hmac
 import hashlib
@@ -793,7 +794,6 @@ def index():
     except Exception:
         recent_patients = []
 
-    # Fetch Incoming AyuPulse Pre-Visit Reports submitted by patients for this clinic
     incoming_handoffs = []
     try:
         h_res = (
@@ -860,7 +860,6 @@ def index():
         </div>
         """
 
-    # Pre-visit AyuPulse Triage Share Link for this Clinic (includes clinic_uid so patients submit without login)
     ayupulse_triage_link = (
         f"{AYUPULSE_BASE_URL}/?clinic={urllib.parse.quote(clinic_name)}"
         f"&clinic_uid={urllib.parse.quote(uid)}"
@@ -893,7 +892,6 @@ def index():
     else:
         recent_rows = '<tr><td colspan="5" class="text-center text-muted py-3">No recent patients registered yet.</td></tr>'
 
-    # Role-based Workspace Switcher Banner
     if role_mode == 'doctor':
         mode_switcher_card = """
         <div class="card shadow-sm border-primary mb-4">
@@ -1091,7 +1089,6 @@ def ayupulse_import():
                 return val.strip()
         return val.strip()
 
-    # Step 2: Doctor or Receptionist confirms and saves the reviewed report into the patient's chart
     if request.method == 'POST' and request.form.get('handoff_stage') != 'preview':
         name = (request.form.get('name') or 'AyuPulse Visitor').strip()
         phone = (request.form.get('phone') or '').strip()
@@ -1150,7 +1147,6 @@ def ayupulse_import():
                 err_text += " — Please log out of ClinicDesk and log back in once to refresh your session token."
             return f"<div class='container mt-4'><div class='alert alert-danger'>Import error: {err_text}</div><a href='/'>Back to Dashboard</a></div>", 500
 
-    # Step 1: Load full payload via handoff_id from Supabase
     handoff_id = (request.args.get('handoff_id') or request.form.get('handoff_id') or '').strip()
     data_src = {}
     if handoff_id:
@@ -1607,18 +1603,24 @@ def search_patients():
     uid = session['user_id']
     query = request.args.get('q', '')
     patients = []
-    if query:
-        res = (
-            db.table('patients')
-            .select('*')
-            .eq('user_id', uid)
-            .or_(f"name.ilike.%{query}%,phone.ilike.%{query}%,abha_id.ilike.%{query}%")
-            .execute()
-        )
-        patients = res.data
-    else:
-        res = db.table('patients').select('*').eq('user_id', uid).order('created_at', desc=True).limit(15).execute()
-        patients = res.data
+    try:
+        if query:
+            res = (
+                db.table('patients')
+                .select('*')
+                .eq('user_id', uid)
+                .or_(f"name.ilike.%{query}%,phone.ilike.%{query}%,abha_id.ilike.%{query}%")
+                .execute()
+            )
+            patients = res.data or []
+        else:
+            res = db.table('patients').select('*').eq('user_id', uid).order('created_at', desc=True).limit(15).execute()
+            patients = res.data or []
+    except Exception as e:
+        if "JWT" in str(e) or "401" in str(e) or "expired" in str(e).lower():
+            session.clear()
+            return redirect(url_for('login', next='/search'))
+        patients = []
 
     rows = ""
     if patients:
@@ -2086,13 +2088,49 @@ def log_visit(patient_id):
         patient = p_res.data[0]
         patient_name = patient['name']
 
-        # Check if this patient already has a visit logged today
-        v_check = db.table('visits').select('id, created_at, visit_date').eq('patient_id', patient_id).order('created_at', desc=True).limit(5).execute()
+        # Check recent visits for same-day warning and 1-click "Repeat Last Rx"
+        v_check = db.table('visits').select('id, created_at, visit_date, notes').eq('patient_id', patient_id).order('created_at', desc=True).limit(10).execute()
         today_str = str(date.today())
         todays_visit = next(
             (v for v in (v_check.data or []) if str(v.get('visit_date', v.get('created_at', '')))[:10] == today_str),
             None
         )
+
+        last_rx_items = []
+        if v_check.data:
+            for prev_v in v_check.data:
+                prev_notes = prev_v.get('notes') or ''
+                if 'DIGITAL PRESCRIPTION (Rx):' in prev_notes:
+                    for line in prev_notes.splitlines():
+                        m = re.match(r'^\d+\.\s*(.+?)\s+—\s+\[(.+?)\]\s+\((.+?)\)\s+for\s+(.+)$', line.strip())
+                        if m:
+                            last_rx_items.append({
+                                "name": m.group(1).strip(),
+                                "dose": m.group(2).strip(),
+                                "timing": m.group(3).strip(),
+                                "dur": m.group(4).strip()
+                            })
+                    if last_rx_items:
+                        break
+
+        # Build self-learning 2-letter medicine autocomplete list from clinic's past prescriptions + common OPD drugs
+        med_suggestions = {
+            "Tab. Paracetamol 650mg", "Tab. Pan-D 40mg", "Tab. Augmentin 625mg",
+            "Tab. Azithral 500mg", "Tab. Allegra 120mg", "Tab. Montair LC",
+            "Tab. Zerodol-SP", "Tab. Telma 40mg", "Tab. Glycomet-GP 1",
+            "Cap. Becosules Z", "Syp. Grilinctus 100ml", "Tab. Ondem 4mg",
+            "Tab. Dolo 650mg", "Tab. Pantop 40mg", "Tab. Combiflam",
+            "Tab. Cetirizine 10mg", "Tab. Amoxyclav 625mg", "Tab. Metformin 500mg"
+        }
+        try:
+            all_v = db.table('visits').select('notes').eq('user_id', uid).order('created_at', desc=True).limit(60).execute()
+            for row in (all_v.data or []):
+                for line in (row.get('notes') or '').splitlines():
+                    m = re.match(r'^\d+\.\s*(.+?)\s+—\s+\[', line.strip())
+                    if m:
+                        med_suggestions.add(m.group(1).strip())
+        except Exception:
+            pass
     except Exception as e:
         return f"<div style='padding:20px;font-family:sans-serif;'><h3>Database Error</h3><p>{str(e)}</p><a href='/'>Back to Dashboard</a></div>", 500
 
@@ -2107,7 +2145,6 @@ def log_visit(patient_id):
         files = request.files.getlist('prescription_files')
         use_ai_ocr = request.form.get('use_ai_ocr')
 
-        # Collect structured Digital Rx Pad lines
         med_names = request.form.getlist('med_name[]')
         med_doses = request.form.getlist('med_dose[]')
         med_timings = request.form.getlist('med_timing[]')
@@ -2194,6 +2231,13 @@ def log_visit(patient_id):
         except Exception as e:
             error = f"Error saving consultation: {str(e)}"
 
+    datalist_options = "".join([f'<option value="{med}">' for med in sorted(med_suggestions)])
+    last_rx_json = json.dumps(last_rx_items)
+    repeat_rx_btn = (
+        '<button type="button" class="btn btn-sm btn-success me-2" onclick="repeatLastRx()">🔁 Repeat Last Rx</button>'
+        if last_rx_items else ''
+    )
+
     same_day_warning = ""
     if todays_visit:
         same_day_warning = f"""
@@ -2218,14 +2262,20 @@ def log_visit(patient_id):
                     </div>
 
                     <div class="card bg-light border-primary-subtle mb-3 p-3">
-                        <div class="d-flex justify-content-between align-items-center mb-2">
+                        <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
                             <span class="fw-bold text-primary">💊 1-Click Digital Prescription Pad (Rx)</span>
-                            <button type="button" class="btn btn-sm btn-outline-primary" onclick="addMedRow()">+ Add Medicine</button>
+                            <div>
+                                {repeat_rx_btn}
+                                <button type="button" class="btn btn-sm btn-outline-primary" onclick="addMedRow()">+ Add Medicine</button>
+                            </div>
                         </div>
+                        <datalist id="clinicMedList">
+                            {datalist_options}
+                        </datalist>
                         <div id="rxContainer">
                             <div class="row g-2 mb-2 rx-row">
                                 <div class="col-md-5">
-                                    <input type="text" name="med_name[]" class="form-control form-control-sm" placeholder="Medicine Name & Strength (e.g. Tab. Pan-D 40mg)">
+                                    <input type="text" name="med_name[]" list="clinicMedList" class="form-control form-control-sm" placeholder="Type 2 letters or pick medicine (e.g. Tab. Pan-D 40mg)">
                                 </div>
                                 <div class="col-md-2">
                                     <select name="med_dose[]" class="form-select form-select-sm">
@@ -2320,6 +2370,21 @@ def log_visit(patient_id):
         </div>
     </div>
     <script>
+        const previousRxData = {last_rx_json};
+        function repeatLastRx() {{
+            if (!previousRxData || !previousRxData.length) return;
+            const container = document.getElementById('rxContainer');
+            const templateRow = container.querySelector('.rx-row').cloneNode(true);
+            container.innerHTML = '';
+            previousRxData.forEach(item => {{
+                const row = templateRow.cloneNode(true);
+                row.querySelector('input[name="med_name[]"]').value = item.name;
+                row.querySelector('select[name="med_dose[]"]').value = item.dose;
+                row.querySelector('select[name="med_timing[]"]').value = item.timing;
+                row.querySelector('input[name="med_duration[]"]').value = item.dur;
+                container.appendChild(row);
+            }});
+        }}
         function addMedRow() {{
             const container = document.getElementById('rxContainer');
             const firstRow = container.querySelector('.rx-row');
@@ -2339,6 +2404,21 @@ def log_visit(patient_id):
     </script>
     """
     return render_page(body)
+
+
+@app.errorhandler(500)
+def handle_500_error(err):
+    err_str = str(getattr(err, "original_exception", err))
+    if "JWT" in err_str or "expired" in err_str.lower() or "401" in err_str:
+        session.clear()
+        return redirect(url_for('login'))
+    return render_page(f"""
+        <div class="alert alert-danger shadow-sm">
+            <h5 class="fw-bold">⚠️ Temporary Server Error</h5>
+            <p class="mb-2">{err_str}</p>
+            <a href="/logout" class="btn btn-sm btn-primary">Refresh Session & Log In</a>
+        </div>
+    """), 500
 
 
 if __name__ == '__main__':
