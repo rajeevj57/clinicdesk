@@ -29,6 +29,38 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 KEY_FILE = ".gemini_key.txt"
 AYUPULSE_BASE_URL = "https://ayupulse-h34b.onrender.com"
 
+# Fast local lookup dictionary for common Indian OPD brand -> active salt(s)
+KNOWN_MEDICINE_SALTS = {
+    "crocin": "Paracetamol",
+    "dolo": "Paracetamol",
+    "calpol": "Paracetamol",
+    "pacimol": "Paracetamol",
+    "paracetamol": "Paracetamol",
+    "pan-d": "Pantoprazole + Domperidone",
+    "pan d": "Pantoprazole + Domperidone",
+    "pantop": "Pantoprazole",
+    "augmentin": "Amoxicillin + Clavulanic Acid",
+    "amoxyclav": "Amoxicillin + Clavulanic Acid",
+    "azithral": "Azithromycin",
+    "allegra": "Fexofenadine",
+    "montair lc": "Montelukast + Levocetirizine",
+    "montair": "Montelukast",
+    "zerodol-sp": "Aceclofenac + Paracetamol + Serratiopeptidase",
+    "zerodol sp": "Aceclofenac + Paracetamol + Serratiopeptidase",
+    "combiflam": "Ibuprofen + Paracetamol",
+    "telma": "Telmisartan",
+    "glycomet-gp": "Glimepiride + Metformin",
+    "glycomet gp": "Glimepiride + Metformin",
+    "metformin": "Metformin",
+    "becosules z": "Vitamin B-Complex + Zinc",
+    "becosules": "Vitamin B-Complex",
+    "grilinctus": "Dextromethorphan + Chlorpheniramine + Guaifenesin",
+    "ondem": "Ondansetron",
+    "cetirizine": "Cetirizine",
+}
+
+_SALT_CACHE = {}
+
 
 def get_db():
     """Attaches the logged-in doctor's Supabase JWT so RLS policies never block inserts/updates."""
@@ -79,14 +111,96 @@ def normalize_med_key(med_label):
     return re.sub(r'\s+', ' ', s).strip()
 
 
+def resolve_medicine_salt(med_name):
+    """Finds the generic salt composition of a medicine using local dict, Supabase cache, or Gemini AI."""
+    norm = normalize_med_key(med_name)
+    if not norm:
+        return ""
+
+    if norm in _SALT_CACHE:
+        return _SALT_CACHE[norm]
+
+    for key, salt in KNOWN_MEDICINE_SALTS.items():
+        if key in norm or norm in key:
+            _SALT_CACHE[norm] = salt
+            return salt
+
+    # Check Supabase medicine_salts cache table if available
+    try:
+        db = get_db()
+        res = db.table('medicine_salts').select('salt_composition').eq('med_key', norm).limit(1).execute()
+        if res.data and res.data[0].get('salt_composition'):
+            salt_val = res.data[0]['salt_composition'].strip()
+            _SALT_CACHE[norm] = salt_val
+            return salt_val
+    except Exception:
+        pass
+
+    # Fallback to Gemini AI to identify the active salt/composition
+    api_key = get_active_gemini_key()
+    if api_key:
+        try:
+            url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key
+            }
+            payload = {
+                "contents": [
+                    {
+                        "parts": [
+                            {
+                                "text": (
+                                    f"What is the active generic salt / composition of the medicine '{med_name}'? "
+                                    "Reply ONLY with the salt name(s) separated by ' + ' (for example: 'Paracetamol' or 'Pantoprazole + Domperidone'). "
+                                    "Do not include sentences, brand explanations, or extra text."
+                                )
+                            }
+                        ]
+                    }
+                ]
+            }
+            resp = requests.post(url, headers=headers, json=payload, timeout=20)
+            data = resp.json()
+            if "candidates" in data:
+                raw_salt = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+                clean_salt = re.sub(r'^[\*\-\•\#\s]+', '', raw_salt).replace('**', '').splitlines()[0].strip()
+                if clean_salt:
+                    _SALT_CACHE[norm] = clean_salt
+                    try:
+                        db = get_db()
+                        db.table('medicine_salts').upsert({
+                            "med_key": norm,
+                            "brand_sample": med_name.strip(),
+                            "salt_composition": clean_salt
+                        }).execute()
+                    except Exception:
+                        pass
+                    return clean_salt
+        except Exception:
+            pass
+
+    return ""
+
+
 def extract_rx_entries_from_notes(notes_text):
-    """Extracts prescribed medicine names from a visit's notes block."""
+    """Extracts prescribed medicine names, salts, doses, timings, and durations from a visit's notes block."""
     items = []
     for line in (notes_text or '').splitlines():
         m = re.match(r'^\d+\.\s*(.+?)\s+—\s+\[(.+?)\]\s+\((.+?)\)\s+for\s+(.+)$', line.strip())
         if m:
+            raw_med_part = m.group(1).strip()
+            salt_match = re.search(r'\s*\[Salt:\s*(.+?)\]\s*$', raw_med_part, re.IGNORECASE)
+            if salt_match:
+                med_only = raw_med_part[:salt_match.start()].strip()
+                salt_val = salt_match.group(1).strip()
+            else:
+                med_only = raw_med_part
+                salt_val = resolve_medicine_salt(med_only)
+
             items.append({
-                "name": m.group(1).strip(),
+                "name": med_only,
+                "salt": salt_val,
                 "dose": m.group(2).strip(),
                 "timing": m.group(3).strip(),
                 "dur": m.group(4).strip()
@@ -95,38 +209,67 @@ def extract_rx_entries_from_notes(notes_text):
 
 
 def build_medicine_repetition_stats(patient_visits, clinic_visits):
-    """Computes per-patient and clinic-wide counts for prescribed medicines (including Crocin)."""
-    patient_med_history = {}  # norm_key -> {"display": ..., "count": int, "dates": [...]}
+    """Computes per-patient and clinic-wide counts for prescribed medicines AND active salts."""
+    patient_med_history = {}   # norm_key -> {"display": ..., "salt": ..., "count": int, "dates": [...]}
+    patient_salt_history = {}  # salt_norm -> {"salt": ..., "count": int, "brands": [...], "dates": [...]}
+
     for v in (patient_visits or []):
         v_date = str(v.get('visit_date') or v.get('created_at') or '')[:10]
-        seen_in_visit = set()
+        seen_med_in_visit = set()
+        seen_salt_in_visit = set()
+
         for item in extract_rx_entries_from_notes(v.get('notes') or ''):
             key = normalize_med_key(item["name"])
-            if not key:
-                continue
-            entry = patient_med_history.setdefault(key, {
-                "display": item["name"],
-                "count": 0,
-                "dates": []
-            })
-            entry["count"] += 1
-            if v_date and v_date not in seen_in_visit:
-                entry["dates"].append(v_date)
-                seen_in_visit.add(v_date)
+            if key:
+                entry = patient_med_history.setdefault(key, {
+                    "display": item["name"],
+                    "salt": item.get("salt") or "",
+                    "count": 0,
+                    "dates": []
+                })
+                entry["count"] += 1
+                if v_date and v_date not in seen_med_in_visit:
+                    entry["dates"].append(v_date)
+                    seen_med_in_visit.add(v_date)
 
-    clinic_med_counts = {}  # norm_key -> {"display": ..., "count": int}
+            salt_str = (item.get("salt") or "").strip()
+            if salt_str:
+                s_key = salt_str.lower()
+                s_entry = patient_salt_history.setdefault(s_key, {
+                    "salt": salt_str,
+                    "count": 0,
+                    "brands": [],
+                    "dates": []
+                })
+                s_entry["count"] += 1
+                if item["name"] not in s_entry["brands"]:
+                    s_entry["brands"].append(item["name"])
+                if v_date and v_date not in seen_salt_in_visit:
+                    s_entry["dates"].append(v_date)
+                    seen_salt_in_visit.add(v_date)
+
+    clinic_med_counts = {}   # norm_key -> {"display": ..., "count": int}
+    clinic_salt_counts = {}  # salt_norm -> {"salt": ..., "count": int}
+
     for v in (clinic_visits or []):
         for item in extract_rx_entries_from_notes(v.get('notes') or ''):
             key = normalize_med_key(item["name"])
-            if not key:
-                continue
-            c_entry = clinic_med_counts.setdefault(key, {
-                "display": item["name"],
-                "count": 0
-            })
-            c_entry["count"] += 1
+            if key:
+                c_entry = clinic_med_counts.setdefault(key, {
+                    "display": item["name"],
+                    "count": 0
+                })
+                c_entry["count"] += 1
 
-    # Ensure 'crocin' is always surfaced if present anywhere or with zero baseline context
+            salt_str = (item.get("salt") or "").strip()
+            if salt_str:
+                s_key = salt_str.lower()
+                cs_entry = clinic_salt_counts.setdefault(s_key, {
+                    "salt": salt_str,
+                    "count": 0
+                })
+                cs_entry["count"] += 1
+
     crocin_patient = {"count": 0, "dates": [], "display": "Crocin"}
     for key, val in patient_med_history.items():
         if "crocin" in key:
@@ -139,6 +282,18 @@ def build_medicine_repetition_stats(patient_visits, clinic_visits):
         if "crocin" in key:
             crocin_clinic_count += val["count"]
 
+    paracetamol_patient_count = 0
+    paracetamol_patient_brands = []
+    for s_key, s_val in patient_salt_history.items():
+        if "paracetamol" in s_key:
+            paracetamol_patient_count += s_val["count"]
+            paracetamol_patient_brands.extend(s_val["brands"])
+
+    paracetamol_clinic_count = 0
+    for s_key, s_val in clinic_salt_counts.items():
+        if "paracetamol" in s_key:
+            paracetamol_clinic_count += s_val["count"]
+
     top_clinic_meds = sorted(
         clinic_med_counts.values(),
         key=lambda x: x["count"],
@@ -147,8 +302,12 @@ def build_medicine_repetition_stats(patient_visits, clinic_visits):
 
     return {
         "patient_med_history": patient_med_history,
+        "patient_salt_history": patient_salt_history,
         "crocin_patient": crocin_patient,
         "crocin_clinic_count": crocin_clinic_count,
+        "paracetamol_patient_count": paracetamol_patient_count,
+        "paracetamol_patient_brands": sorted(set(paracetamol_patient_brands)),
+        "paracetamol_clinic_count": paracetamol_clinic_count,
         "top_clinic_meds": top_clinic_meds
     }
 
@@ -241,7 +400,7 @@ def extract_medical_file_with_ai(file_bytes, mime_type, document_type="Prescript
         prompt_text = (
             f"Extract the medical details from this {document_type} strictly in two sections:\n"
             "DIAGNOSIS: [If any lab value or finding is out of reference range/abnormal, start with 'ABNORMAL: <abnormal items> | ' followed by conditions/tests separated by commas; otherwise list conditions/tests separated by commas]\n"
-            "NOTES: [All medications, dosages, lab values (prefix out-of-range values with '⚠️ ABNORMAL:'), and doctor instructions clearly]"
+            "NOTES: [All medications (include generic salt in brackets if visible), dosages, lab values (prefix out-of-range values with '⚠️ ABNORMAL:'), and doctor instructions clearly]"
         )
 
     headers = {
@@ -2188,7 +2347,7 @@ def log_visit(patient_id):
         patient = p_res.data[0]
         patient_name = patient['name']
 
-        # Check recent visits for same-day warning, 1-click "Repeat Last Rx", and medicine repetition counts
+        # Check recent visits for same-day warning, 1-click "Repeat Last Rx", and medicine/salt repetition counts
         v_check = db.table('visits').select('id, created_at, visit_date, notes').eq('patient_id', patient_id).order('created_at', desc=True).limit(25).execute()
         patient_visits_list = v_check.data or []
         today_str = str(date.today())
@@ -2204,13 +2363,13 @@ def log_visit(patient_id):
                 last_rx_items = extracted
                 break
 
-        # Build self-learning 2-letter medicine autocomplete list + clinic-wide medicine repetition counts
+        # Build self-learning medicine autocomplete list + clinic-wide medicine/salt repetition counts
         med_suggestions = {
-            "Tab. Paracetamol 650mg", "Tab. Crocin 650mg", "Tab. Pan-D 40mg",
-            "Tab. Augmentin 625mg", "Tab. Azithral 500mg", "Tab. Allegra 120mg",
-            "Tab. Montair LC", "Tab. Zerodol-SP", "Tab. Telma 40mg",
-            "Tab. Glycomet-GP 1", "Cap. Becosules Z", "Syp. Grilinctus 100ml",
-            "Tab. Ondem 4mg", "Tab. Dolo 650mg", "Tab. Pantop 40mg",
+            "Tab. Paracetamol 650mg", "Tab. Crocin 650mg", "Tab. Dolo 650mg",
+            "Tab. Pan-D 40mg", "Tab. Augmentin 625mg", "Tab. Azithral 500mg",
+            "Tab. Allegra 120mg", "Tab. Montair LC", "Tab. Zerodol-SP",
+            "Tab. Telma 40mg", "Tab. Glycomet-GP 1", "Cap. Becosules Z",
+            "Syp. Grilinctus 100ml", "Tab. Ondem 4mg", "Tab. Pantop 40mg",
             "Tab. Combiflam", "Tab. Cetirizine 10mg", "Tab. Amoxyclav 625mg",
             "Tab. Metformin 500mg"
         }
@@ -2251,7 +2410,9 @@ def log_visit(patient_id):
                 dose = med_doses[idx_m] if idx_m < len(med_doses) else '1-0-1'
                 timing = med_timings[idx_m] if idx_m < len(med_timings) else 'After Food'
                 dur = (med_durations[idx_m] if idx_m < len(med_durations) else '5 Days').strip() or '5 Days'
-                rx_lines.append(f"{len(rx_lines) + 1}. {m_clean}  —  [{dose}] ({timing}) for {dur}")
+                salt_resolved = resolve_medicine_salt(m_clean)
+                salt_tag = f" [Salt: {salt_resolved}]" if salt_resolved else ""
+                rx_lines.append(f"{len(rx_lines) + 1}. {m_clean}{salt_tag}  —  [{dose}] ({timing}) for {dur}")
 
         rx_block = ""
         if rx_lines:
@@ -2336,11 +2497,13 @@ def log_visit(patient_id):
 
     crocin_pt = rep_stats["crocin_patient"]
     crocin_dates_str = ", ".join(crocin_pt["dates"]) if crocin_pt["dates"] else "None"
+    pcm_brands_str = ", ".join(rep_stats["paracetamol_patient_brands"]) if rep_stats["paracetamol_patient_brands"] else "None"
     crocin_banner = f"""
     <div class="alert alert-info border-info py-2 px-3 small mb-3">
-        <strong>💊 Crocin / Paracetamol Frequency Tracker:</strong>
-        Given to <strong>{patient_name}</strong>: <strong>{crocin_pt['count']} time(s)</strong> (Dates: {crocin_dates_str})
-        &nbsp;|&nbsp; Across clinic recent visits: <strong>{rep_stats['crocin_clinic_count']} time(s)</strong>.
+        <strong>💊 Crocin / Paracetamol Salt & Brand Tracker:</strong>
+        Crocin given to <strong>{patient_name}</strong>: <strong>{crocin_pt['count']} time(s)</strong> (Dates: {crocin_dates_str})
+        &nbsp;|&nbsp; Any <strong>Paracetamol</strong> brand to {patient_name}: <strong>{rep_stats['paracetamol_patient_count']} time(s)</strong> ({pcm_brands_str})
+        &nbsp;|&nbsp; Clinic recent visits: Crocin <strong>{rep_stats['crocin_clinic_count']}x</strong>, Paracetamol salt <strong>{rep_stats['paracetamol_clinic_count']}x</strong>.
     </div>
     """
 
@@ -2360,7 +2523,8 @@ def log_visit(patient_id):
         """
 
     rep_history_json = json.dumps(rep_stats["patient_med_history"])
-    clinic_counts_json = json.dumps(rep_stats["top_clinic_meds"])
+    salt_history_json = json.dumps(rep_stats["patient_salt_history"])
+    known_salts_json = json.dumps(KNOWN_MEDICINE_SALTS)
 
     body = f"""
     <div class="row justify-content-center">
@@ -2390,7 +2554,8 @@ def log_visit(patient_id):
                         <div id="rxContainer">
                             <div class="row g-2 mb-2 rx-row">
                                 <div class="col-md-5">
-                                    <input type="text" name="med_name[]" list="clinicMedList" class="form-control form-control-sm med-name-input" placeholder="Type medicine (e.g. Tab. Crocin 650mg or Tab. Pan-D 40mg)" oninput="checkMedRepetition(this)" onchange="checkMedRepetition(this)">
+                                    <input type="text" name="med_name[]" list="clinicMedList" class="form-control form-control-sm med-name-input" placeholder="Type medicine (e.g. Tab. Crocin 650mg or Tab. Dolo 650mg)" oninput="checkMedRepetition(this)" onchange="checkMedRepetition(this)">
+                                    <div class="small text-muted salt-preview mt-1" style="font-size:0.78rem;"></div>
                                 </div>
                                 <div class="col-md-2">
                                     <select name="med_dose[]" class="form-select form-select-sm">
@@ -2492,7 +2657,8 @@ def log_visit(patient_id):
     <script>
         const previousRxData = {last_rx_json};
         const patientMedHistory = {rep_history_json};
-        const clinicTopMeds = {clinic_counts_json};
+        const patientSaltHistory = {salt_history_json};
+        const knownSalts = {known_salts_json};
 
         function normalizeMed(str) {{
             return (str || '')
@@ -2503,13 +2669,36 @@ def log_visit(patient_id):
                 .trim();
         }}
 
+        function findKnownSalt(medStr) {{
+            const norm = normalizeMed(medStr);
+            if (!norm) return '';
+            for (const [k, saltVal] of Object.entries(knownSalts)) {{
+                if (norm.includes(k) || k.includes(norm)) {{
+                    return saltVal;
+                }}
+            }}
+            return '';
+        }}
+
         function checkMedRepetition(inputEl) {{
             const alertBox = document.getElementById('medRepeatAlert');
+            const rowEl = inputEl.closest('.rx-row');
+            const saltPreviewEl = rowEl ? rowEl.querySelector('.salt-preview') : null;
+
             const norm = normalizeMed(inputEl.value);
+            const detectedSalt = findKnownSalt(inputEl.value);
+
+            if (saltPreviewEl) {{
+                saltPreviewEl.innerHTML = detectedSalt
+                    ? `Salt: <strong>${{detectedSalt}}</strong>`
+                    : (norm.length >= 3 ? 'Salt: <em>Auto-resolved by AI on save</em>' : '');
+            }}
+
             if (!norm || norm.length < 3) {{
                 alertBox.style.display = 'none';
                 return;
             }}
+
             let totalPtCount = 0;
             let datesFound = [];
             let matchedLabel = inputEl.value.trim();
@@ -2522,9 +2711,30 @@ def log_visit(patient_id):
                 }}
             }}
 
+            let saltRepeatCount = 0;
+            let saltBrands = [];
+            if (detectedSalt) {{
+                const saltNorm = detectedSalt.toLowerCase();
+                for (const [sKey, sInfo] of Object.entries(patientSaltHistory)) {{
+                    if (sKey.includes(saltNorm) || saltNorm.includes(sKey)) {{
+                        saltRepeatCount += sInfo.count;
+                        if (sInfo.brands) saltBrands = saltBrands.concat(sInfo.brands);
+                    }}
+                }}
+            }}
+
+            const messages = [];
             if (totalPtCount > 0) {{
                 const uniqueDates = [...new Set(datesFound)].join(', ');
-                alertBox.innerHTML = `⚠️ <strong>${{matchedLabel}}</strong> was previously prescribed to this patient <strong>${{totalPtCount}} time(s)</strong> (Dates: ${{uniqueDates || 'on file'}}).`;
+                messages.push(`<strong>${{matchedLabel}}</strong> brand given <strong>${{totalPtCount}} time(s)</strong> (Dates: ${{uniqueDates || 'on file'}})`);
+            }}
+            if (saltRepeatCount > 0) {{
+                const uniqueBrands = [...new Set(saltBrands)].join(', ');
+                messages.push(`Salt <strong>${{detectedSalt}}</strong> already given <strong>${{saltRepeatCount}} time(s)</strong> (Brands: ${{uniqueBrands || 'prior visit'}})`);
+            }}
+
+            if (messages.length > 0) {{
+                alertBox.innerHTML = '⚠️ ' + messages.join(' &nbsp;|&nbsp; ');
                 alertBox.style.display = 'block';
             }} else {{
                 alertBox.style.display = 'none';
@@ -2554,6 +2764,8 @@ def log_visit(patient_id):
             clone.querySelectorAll('input').forEach(inp => {{
                 inp.value = inp.name === 'med_duration[]' ? '5 Days' : '';
             }});
+            const sp = clone.querySelector('.salt-preview');
+            if (sp) sp.innerHTML = '';
             container.appendChild(clone);
         }}
         function addFileRow() {{
