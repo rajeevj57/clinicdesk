@@ -18,7 +18,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 
 app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
-app.secret_key = "clinicdesk_secure_random_secret_key"
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", "clinicdesk_secure_random_secret_key")
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 # ClinicDesk Supabase Credentials
@@ -95,22 +95,62 @@ def get_active_gemini_key():
     return ""
 
 
+def make_clinic_slug(clinic_name, user_id):
+    """Generates a deterministic, URL-safe clinic check-in slug."""
+    base = re.sub(r'[^a-z0-9]+', '-', (clinic_name or 'clinic').lower()).strip('-') or 'clinic'
+    suffix = hashlib.sha256(str(user_id).encode('utf-8')).hexdigest()[:6]
+    return f"{base[:28]}-{suffix}"
+
+
+def resolve_clinic_by_slug(clinic_slug):
+    """Finds the clinic record matching a QR check-in slug."""
+    slug_clean = (clinic_slug or '').strip().lower()
+    if not slug_clean:
+        return None
+    try:
+        res = supabase.table('clinics').select('*').execute()
+        for row in (res.data or []):
+            uid = str(row.get('user_id') or '')
+            cname = row.get('clinic_name') or 'ClinicDesk'
+            expected = make_clinic_slug(cname, uid)
+            if slug_clean == expected or slug_clean == uid.lower():
+                row['clinic_slug'] = expected
+                return row
+    except Exception:
+        pass
+    return None
+
+
 def get_clinic_info(user_id):
-    """Fetches clinic, doctor display details, and 4-digit PIN for a given user_id."""
+    """Fetches clinic, doctor display details, slug, and 4-digit PIN for a given user_id."""
+    default_slug = make_clinic_slug("ClinicDesk", user_id or "default")
     if not user_id:
-        return {"clinic_name": "ClinicDesk", "doctor_name": "Doctor", "doctor_pin": "1234"}
+        return {
+            "clinic_name": "ClinicDesk",
+            "doctor_name": "Doctor",
+            "doctor_pin": "1234",
+            "clinic_slug": default_slug,
+        }
     try:
         db = get_db()
         res = db.table('clinics').select('*').eq('user_id', user_id).execute()
         if res.data:
+            row = res.data[0]
+            cname = row.get("clinic_name") or "ClinicDesk"
             return {
-                "clinic_name": res.data[0].get("clinic_name") or "ClinicDesk",
-                "doctor_name": res.data[0].get("doctor_name") or "Doctor",
-                "doctor_pin": str(res.data[0].get("doctor_pin") or "1234")
+                "clinic_name": cname,
+                "doctor_name": row.get("doctor_name") or "Doctor",
+                "doctor_pin": str(row.get("doctor_pin") or "1234"),
+                "clinic_slug": make_clinic_slug(cname, user_id),
             }
     except Exception:
         pass
-    return {"clinic_name": "ClinicDesk", "doctor_name": "Doctor", "doctor_pin": "1234"}
+    return {
+        "clinic_name": "ClinicDesk",
+        "doctor_name": "Doctor",
+        "doctor_pin": "1234",
+        "clinic_slug": default_slug,
+    }
 
 
 def normalize_med_key(med_label):
@@ -134,7 +174,6 @@ def resolve_medicine_salt(med_name):
             _SALT_CACHE[norm] = salt
             return salt
 
-    # Check Supabase medicine_salts cache table if available
     try:
         db = get_db()
         res = db.table('medicine_salts').select('salt_composition').eq('med_key', norm).limit(1).execute()
@@ -145,7 +184,6 @@ def resolve_medicine_salt(med_name):
     except Exception:
         pass
 
-    # Fallback to Gemini AI to identify the active salt/composition
     api_key = get_active_gemini_key()
     if api_key:
         try:
@@ -532,7 +570,7 @@ def render_page(body_content, **kwargs):
         nav_links = f"""
             {mode_badge}
             <a href="/" class="btn btn-outline-light btn-sm me-2">Dashboard</a>
-            <a href="/appointments" class="btn btn-outline-light btn-sm me-2">📅 Appointments</a>
+            <a href="/appointments" class="btn btn-outline-light btn-sm me-2">📅 Queue</a>
             {revenue_nav}
             <a href="/search" class="btn btn-outline-light btn-sm me-2">Search Patients</a>
             <a href="/register" class="btn btn-outline-light btn-sm me-2">Register Patient</a>
@@ -553,6 +591,7 @@ def render_page(body_content, **kwargs):
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>{clinic_brand} | ClinicDesk SaaS</title>
         <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
     </head>
     <body class="bg-light">
         <nav class="navbar navbar-dark bg-primary shadow-sm mb-4">
@@ -570,6 +609,203 @@ def render_page(body_content, **kwargs):
     </html>
     """
     return render_template_string(html, **kwargs)
+
+
+@app.route('/checkin/<clinic_slug>', methods=['GET', 'POST'])
+def public_qr_checkin(clinic_slug):
+    """Patient-facing mobile self-check-in page opened by scanning the clinic's QR code."""
+    clinic = resolve_clinic_by_slug(clinic_slug)
+    if not clinic:
+        return "Invalid or inactive clinic QR check-in link.", 404
+
+    clinic_uid = str(clinic.get('user_id'))
+    clinic_name = clinic.get('clinic_name') or 'ClinicDesk'
+    doctor_name = clinic.get('doctor_name') or 'Doctor'
+    today_str = str(date.today())
+
+    error = None
+    assigned_token = None
+    waiting_ahead = 0
+    patient_name = ""
+    patient_phone = ""
+
+    if request.method == 'POST':
+        patient_name = (request.form.get('name') or '').strip()
+        raw_phone = (request.form.get('phone') or '').strip()
+        digits_phone = "".join(filter(str.isdigit, raw_phone))
+        age_raw = (request.form.get('age') or '').strip()
+        gender = (request.form.get('gender') or 'Other').strip()
+
+        if not patient_name or len(digits_phone) < 10:
+            error = "Please enter your full name and a valid 10-digit mobile number."
+        else:
+            clean_phone = digits_phone[-10:]
+            try:
+                existing_p = (
+                    supabase.table('patients')
+                    .select('*')
+                    .eq('user_id', clinic_uid)
+                    .eq('phone', clean_phone)
+                    .limit(1)
+                    .execute()
+                )
+                if existing_p.data:
+                    patient_id = existing_p.data[0]['id']
+                    patient_name = existing_p.data[0].get('name') or patient_name
+                else:
+                    ins_p = supabase.table('patients').insert({
+                        "user_id": clinic_uid,
+                        "name": patient_name,
+                        "phone": clean_phone,
+                        "age": int(age_raw) if age_raw.isdigit() else None,
+                        "gender": gender if gender in ("Male", "Female", "Other") else "Other",
+                    }).execute()
+                    patient_id = ins_p.data[0]['id']
+
+                today_appts = (
+                    supabase.table('appointments')
+                    .select('id, patient_id, status')
+                    .eq('user_id', clinic_uid)
+                    .eq('appointment_date', today_str)
+                    .order('created_at')
+                    .execute()
+                ).data or []
+
+                already_active = next(
+                    (idx + 1 for idx, a in enumerate(today_appts)
+                     if a.get('patient_id') == patient_id and a.get('status') in ('Waiting', 'In Consultation')),
+                    None
+                )
+
+                if already_active:
+                    assigned_token = already_active
+                else:
+                    supabase.table('appointments').insert({
+                        "user_id": clinic_uid,
+                        "patient_id": patient_id,
+                        "appointment_date": today_str,
+                        "time_slot": "QR Check-In",
+                        "status": "Waiting",
+                    }).execute()
+                    assigned_token = len(today_appts) + 1
+
+                waiting_ahead = sum(
+                    1 for a in today_appts
+                    if a.get('status') == 'Waiting' and a.get('patient_id') != patient_id
+                )
+                patient_phone = clean_phone
+            except Exception as e:
+                error = f"Could not complete check-in: {str(e)}"
+
+    current_waiting_count = 0
+    try:
+        q_rows = (
+            supabase.table('appointments')
+            .select('id, status')
+            .eq('user_id', clinic_uid)
+            .eq('appointment_date', today_str)
+            .execute()
+        ).data or []
+        current_waiting_count = sum(1 for r in q_rows if r.get('status') == 'Waiting')
+    except Exception:
+        current_waiting_count = 0
+
+    if assigned_token is not None:
+        status_block = f"""
+        <div class="alert alert-success text-center p-4 rounded-3">
+            <div class="text-uppercase small fw-bold text-success mb-1">Check-In Confirmed</div>
+            <h1 class="display-3 fw-bold text-success mb-2">Token #{assigned_token}</h1>
+            <p class="mb-1"><strong>Patient:</strong> {patient_name} ({patient_phone})</p>
+            <p class="mb-2"><strong>Clinic:</strong> {clinic_name} — {doctor_name}</p>
+            <span class="badge bg-dark fs-6">Patients Waiting Ahead: {waiting_ahead}</span>
+            <p class="small text-muted mt-3 mb-0">Please stay seated in the waiting area. Your details are already live on the reception & doctor screen.</p>
+        </div>
+        <a href="/checkin/{clinic_slug}" class="btn btn-outline-primary w-100 mt-2">Register Another Family Member</a>
+        """
+    else:
+        status_block = f"""
+        {f'<div class="alert alert-danger">{error}</div>' if error else ''}
+        <form method="POST">
+            <div class="mb-3">
+                <label class="form-label fw-semibold">Patient Full Name *</label>
+                <input type="text" name="name" value="{patient_name}" class="form-control form-control-lg" placeholder="e.g. Ananya Sharma" required>
+            </div>
+            <div class="mb-3">
+                <label class="form-label fw-semibold">Mobile Number (10 Digits) *</label>
+                <input type="tel" name="phone" value="{patient_phone}" class="form-control form-control-lg" placeholder="e.g. 9810012345" required>
+            </div>
+            <div class="row">
+                <div class="col-6 mb-3">
+                    <label class="form-label">Age</label>
+                    <input type="number" name="age" class="form-control" placeholder="Years">
+                </div>
+                <div class="col-6 mb-3">
+                    <label class="form-label">Gender</label>
+                    <select name="gender" class="form-select">
+                        <option value="Male">Male</option>
+                        <option value="Female">Female</option>
+                        <option value="Other">Other</option>
+                    </select>
+                </div>
+            </div>
+            <button type="submit" class="btn btn-primary btn-lg w-100 fw-semibold">🎫 Join Queue & Get Token</button>
+        </form>
+        """
+
+    return f"""
+    <!DOCTYPE html>
+    <html lang="en">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Patient Self Check-In | {clinic_name}</title>
+        <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    </head>
+    <body class="bg-light">
+        <div class="container py-4" style="max-width: 480px;">
+            <div class="card shadow-sm border-0 p-4 rounded-4">
+                <div class="text-center mb-3">
+                    <span class="badge bg-primary-subtle text-primary border border-primary-subtle mb-2">📱 Instant QR Check-In</span>
+                    <h4 class="fw-bold text-primary mb-1">{clinic_name}</h4>
+                    <div class="small text-muted">Dr. {doctor_name} • Currently Waiting: <strong>{current_waiting_count}</strong></div>
+                </div>
+                {status_block}
+            </div>
+        </div>
+    </body>
+    </html>
+    """
+
+
+@app.route('/api/queue/live')
+@login_required
+def api_queue_live():
+    """Returns live waiting count and queue snapshot for the logged-in clinic."""
+    db = get_db()
+    uid = session['user_id']
+    target_date = request.args.get('date', str(date.today()))
+    try:
+        rows = (
+            db.table('appointments')
+            .select('id, status, time_slot, patients(id, name, phone)')
+            .eq('user_id', uid)
+            .eq('appointment_date', target_date)
+            .order('created_at')
+            .execute()
+        ).data or []
+        waiting_count = sum(1 for r in rows if r.get('status') == 'Waiting')
+        in_consult_count = sum(1 for r in rows if r.get('status') == 'In Consultation')
+        completed_count = sum(1 for r in rows if r.get('status') == 'Completed')
+        return jsonify({
+            "ok": True,
+            "date": target_date,
+            "waiting_count": waiting_count,
+            "in_consultation_count": in_consult_count,
+            "completed_count": completed_count,
+            "total_count": len(rows),
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
 
 
 @app.route('/api/find-salt', methods=['POST'])
@@ -1034,12 +1270,19 @@ def quick_add_to_queue(patient_id):
 def index():
     db = get_db()
     uid = session['user_id']
-    clinic_name = session.get('clinic_name', 'ClinicDesk')
-    doctor_name = session.get('doctor_name', 'Doctor')
+    clinic_info = get_clinic_info(uid)
+    clinic_name = clinic_info['clinic_name']
+    doctor_name = clinic_info['doctor_name']
+    clinic_slug = clinic_info['clinic_slug']
+    session['clinic_name'] = clinic_name
+    session['doctor_name'] = doctor_name
+
     role_mode = session.get('role_mode', 'doctor')
     pin_error = request.args.get('pin_error')
     pin_saved = request.args.get('pin_saved')
     queued_ok = request.args.get('queued')
+
+    qr_checkin_url = url_for('public_qr_checkin', clinic_slug=clinic_slug, _external=True)
 
     try:
         p_res = db.table('patients').select('id', count='exact').eq('user_id', uid).execute()
@@ -1058,10 +1301,13 @@ def index():
 
     today_str = str(date.today())
     try:
-        a_res = db.table('appointments').select('id', count='exact').eq('user_id', uid).eq('appointment_date', today_str).execute()
-        today_appts = a_res.count if a_res.count is not None else len(a_res.data)
+        a_res = db.table('appointments').select('id, status').eq('user_id', uid).eq('appointment_date', today_str).execute()
+        today_rows = a_res.data if a_res.data else []
+        today_appts = len(today_rows)
+        waiting_now = sum(1 for r in today_rows if r.get('status') == 'Waiting')
     except Exception:
         today_appts = 0
+        waiting_now = 0
 
     try:
         recent_res = db.table('patients').select('*').eq('user_id', uid).order('created_at', desc=True).limit(5).execute()
@@ -1242,7 +1488,7 @@ def index():
     <div class="row mb-3">
         <div class="col-md-12">
             <h2 class="fw-bold text-primary">🏥 {clinic_name} — Workspace Dashboard</h2>
-            <p class="text-muted mb-2">Welcome back, <strong>{doctor_name}</strong>! Live operational overview for today ({today_str}).</p>
+            <p class="text-muted mb-2">Welcome back, <strong>{doctor_name}</strong>! Live operational overview for today ({today_str}) • Currently Waiting: <strong>{waiting_now}</strong>.</p>
             {alert_banner}
         </div>
     </div>
@@ -1262,8 +1508,9 @@ def index():
         <div class="col-md-3">
             <div class="card shadow-sm border-0 bg-success text-white p-3">
                 <div class="card-body">
-                    <h6 class="text-uppercase fw-semibold mb-2">Today's Appts</h6>
-                    <h2 class="display-5 fw-bold mb-0">{today_appts}</h2>
+                    <h6 class="text-uppercase fw-semibold mb-2">Waiting Now</h6>
+                    <h2 class="display-5 fw-bold mb-0">{waiting_now}</h2>
+                    <small class="opacity-75">Total today: {today_appts}</small>
                 </div>
             </div>
         </div>
@@ -1278,12 +1525,12 @@ def index():
         {revenue_stat_card}
     </div>
 
-    <div class="row g-4">
+    <div class="row g-4 mb-4">
         <div class="col-md-4">
             <div class="card shadow-sm p-4 h-100">
                 <h5 class="text-primary mb-3">⚡ Quick Actions</h5>
                 <div class="d-grid gap-2">
-                    <a href="/appointments" class="btn btn-outline-primary">📅 View Today's Queue</a>
+                    <a href="/appointments" class="btn btn-outline-primary">📅 View Today's Queue ({waiting_now} Waiting)</a>
                     {revenue_quick_btn}
                     <a href="/register" class="btn btn-primary">➕ Register New Patient</a>
                 </div>
@@ -1297,10 +1544,24 @@ def index():
                 <div id="triageCopyMsg" class="text-success small mt-2 fw-semibold text-center" style="display:none;">✅ Pre-visit triage link copied!</div>
             </div>
         </div>
-        <div class="col-md-8">
+
+        <div class="col-md-4">
+            <div class="card shadow-sm border-primary-subtle p-4 h-100 text-center">
+                <h5 class="text-primary mb-1">📱 Clinic Self Check-In QR</h5>
+                <p class="small text-muted mb-3">Patients scan to enter Name & Mobile and join the queue automatically.</p>
+                <div id="clinicQrBox" class="d-flex justify-content-center my-2"></div>
+                <div class="small text-muted text-break mb-3">{qr_checkin_url}</div>
+                <div class="d-grid gap-2">
+                    <a href="/checkin/{clinic_slug}" target="_blank" class="btn btn-sm btn-primary">🔗 Open Patient Check-In Page</a>
+                    <button type="button" onclick="window.print()" class="btn btn-sm btn-outline-secondary">🖨️ Print Desk QR Standee</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-md-4">
             <div class="card shadow-sm h-100">
                 <div class="card-header bg-white py-3">
-                    <h5 class="mb-0 text-primary">Recent Patient Registrations</h5>
+                    <h5 class="mb-0 text-primary">Recent Patients</h5>
                 </div>
                 <div class="card-body p-0">
                     <table class="table table-hover mb-0 align-middle">
@@ -1308,8 +1569,6 @@ def index():
                             <tr>
                                 <th>Name</th>
                                 <th>Phone</th>
-                                <th>ABHA ID</th>
-                                <th>Age</th>
                                 <th class="text-end">Action</th>
                             </tr>
                         </thead>
@@ -1322,6 +1581,11 @@ def index():
         </div>
     </div>
     <script>
+        new QRCode(document.getElementById("clinicQrBox"), {{
+            text: "{qr_checkin_url}",
+            width: 145,
+            height: 145
+        }});
         function copyTriageLink() {{
             navigator.clipboard.writeText("{ayupulse_triage_link}");
             document.getElementById("triageCopyMsg").style.display = "block";
@@ -1643,7 +1907,7 @@ def appointments_queue():
         if action == 'add':
             patient_id = request.form.get('patient_id')
             appt_date = request.form.get('appointment_date')
-            time_slot = request.form.get('time_slot')
+            time_slot = request.form.get('time_slot') or 'Walk-In'
 
             try:
                 db.table('appointments').insert({
@@ -1653,7 +1917,7 @@ def appointments_queue():
                     "time_slot": time_slot,
                     "status": "Waiting"
                 }).execute()
-                success = "Appointment added to queue successfully!"
+                success = "Patient added to waiting queue!"
             except Exception as e:
                 error = f"Error adding appointment: {str(e)}"
 
@@ -1662,14 +1926,53 @@ def appointments_queue():
             new_status = request.form.get('status')
             try:
                 db.table('appointments').update({"status": new_status}).eq('id', appt_id).eq('user_id', uid).execute()
+                success = f"Status updated to {new_status}."
             except Exception as e:
                 error = f"Error updating status: {str(e)}"
+
+        elif action == 'collect_fee':
+            pt_id = request.form.get('patient_id')
+            fee_amt = float(request.form.get('fee_amount') or 500)
+            pay_mode = request.form.get('payment_mode') or 'UPI'
+            try:
+                today_visits = (
+                    db.table('visits')
+                    .select('id, notes')
+                    .eq('user_id', uid)
+                    .eq('patient_id', int(pt_id))
+                    .order('created_at', desc=True)
+                    .limit(1)
+                    .execute()
+                ).data or []
+                if today_visits:
+                    v_row = today_visits[0]
+                    updated_notes = f"{v_row.get('notes') or ''}\n[Fee Paid via {pay_mode}: ₹{fee_amt:,.0f}]".strip()
+                    db.table('visits').update({
+                        "consultation_fee": fee_amt,
+                        "payment_status": "Paid",
+                        "notes": updated_notes
+                    }).eq('id', v_row['id']).eq('user_id', uid).execute()
+                else:
+                    db.table('visits').insert({
+                        "user_id": uid,
+                        "patient_id": int(pt_id),
+                        "diagnosis_tags": f"OPD Consultation ({pay_mode})",
+                        "notes": f"Consultation fee of ₹{fee_amt:,.0f} collected via {pay_mode}.",
+                        "consultation_fee": fee_amt,
+                        "payment_status": "Paid"
+                    }).execute()
+                success = f"Recorded ₹{fee_amt:,.0f} ({pay_mode}) as Paid!"
+            except Exception as e:
+                error = f"Could not record fee: {str(e)}"
 
     p_res = db.table('patients').select('id, name, phone').eq('user_id', uid).order('name').execute()
     patients = p_res.data if p_res.data else []
 
     a_res = db.table('appointments').select('*, patients(name, phone, id)').eq('user_id', uid).eq('appointment_date', selected_date).order('created_at').execute()
     appointments = a_res.data if a_res.data else []
+
+    waiting_count = sum(1 for a in appointments if a.get('status') == 'Waiting')
+    completed_count = sum(1 for a in appointments if a.get('status') == 'Completed')
 
     patient_options = "".join([f'<option value="{p["id"]}">{p["name"]} ({p["phone"]})</option>' for p in patients])
 
@@ -1680,6 +1983,8 @@ def appointments_queue():
             p_name = p_info.get('name', 'Unknown')
             p_id = p_info.get('id', '#')
             status = a.get('status', 'Waiting')
+            slot = a.get('time_slot', 'Walk-in')
+            slot_badge = '<span class="badge bg-primary-subtle text-primary border ms-1">QR</span>' if 'QR' in str(slot) else ''
 
             badge_color = "bg-warning text-dark"
             if status == "In Consultation":
@@ -1693,10 +1998,10 @@ def appointments_queue():
             <tr>
                 <td class="fw-bold">#{idx}</td>
                 <td><a href="/patient/{p_id}" class="text-decoration-none fw-bold">{p_name}</a></td>
-                <td>{a.get('time_slot', 'Walk-in')}</td>
+                <td>{slot} {slot_badge}</td>
                 <td><span class="badge {badge_color}">{status}</span></td>
                 <td>
-                    <form method="POST" class="d-inline">
+                    <form method="POST" class="d-inline me-1">
                         <input type="hidden" name="action" value="update_status">
                         <input type="hidden" name="appointment_id" value="{a['id']}">
                         <select name="status" onchange="this.form.submit()" class="form-select form-select-sm d-inline-block w-auto">
@@ -1705,6 +2010,16 @@ def appointments_queue():
                             <option value="Completed" {'selected' if status == 'Completed' else ''}>Completed</option>
                             <option value="Cancelled" {'selected' if status == 'Cancelled' else ''}>Cancelled</option>
                         </select>
+                    </form>
+                    <form method="POST" class="d-inline-flex align-items-center gap-1">
+                        <input type="hidden" name="action" value="collect_fee">
+                        <input type="hidden" name="patient_id" value="{p_id}">
+                        <input type="number" name="fee_amount" value="500" class="form-control form-control-sm" style="width:72px;">
+                        <select name="payment_mode" class="form-select form-select-sm" style="width:82px;">
+                            <option value="UPI">UPI</option>
+                            <option value="Cash">Cash</option>
+                        </select>
+                        <button type="submit" class="btn btn-sm btn-outline-success">Paid</button>
                     </form>
                 </td>
             </tr>
@@ -1715,7 +2030,13 @@ def appointments_queue():
     body = f"""
     <div class="row">
         <div class="col-md-12">
-            <h3 class="mb-4">📅 Daily Appointment Queue</h3>
+            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+                <h3 class="mb-0">📅 Daily Appointment Queue</h3>
+                <div>
+                    <span class="badge bg-warning text-dark fs-6 me-2">⏳ Waiting: {waiting_count}</span>
+                    <span class="badge bg-success fs-6">✅ Completed: {completed_count}</span>
+                </div>
+            </div>
             {f'<div class="alert alert-success">{success}</div>' if success else ''}
             {f'<div class="alert alert-danger">{error}</div>' if error else ''}
         </div>
@@ -1736,9 +2057,9 @@ def appointments_queue():
                             <tr>
                                 <th>Token</th>
                                 <th>Patient Name</th>
-                                <th>Time Slot</th>
+                                <th>Source / Slot</th>
                                 <th>Status</th>
-                                <th>Update Status</th>
+                                <th>Queue & Fee Payment</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -1751,7 +2072,7 @@ def appointments_queue():
 
         <div class="col-md-4">
             <div class="card shadow-sm p-4">
-                <h5 class="text-primary mb-3">➕ Schedule Appointment</h5>
+                <h5 class="text-primary mb-3">➕ Add Patient to Queue</h5>
                 <form method="POST">
                     <input type="hidden" name="action" value="add">
                     <div class="mb-3">
@@ -2412,6 +2733,7 @@ def log_visit(patient_id):
         document_type = request.form.get('document_type', 'Prescription')
         fee = request.form.get('consultation_fee', 0)
         payment_status = request.form.get('payment_status', 'Paid')
+        payment_mode = request.form.get('payment_mode', 'UPI')
         followup_days = (request.form.get('followup_days') or '').strip()
         files = request.files.getlist('prescription_files')
         use_ai_ocr = request.form.get('use_ai_ocr')
@@ -2438,8 +2760,14 @@ def log_visit(patient_id):
         if followup_days:
             rx_block += f"\n\n📅 Follow-Up Advice: Review after {followup_days}."
 
+        fee_note = f"Payment Mode: {payment_mode} ({payment_status})"
+        if notes:
+            notes = f"{notes}\n{fee_note}"
+        else:
+            notes = fee_note
+
         if rx_block:
-            notes = f"{rx_block}\n\n{notes}".strip() if notes else rx_block
+            notes = f"{rx_block}\n\n{notes}".strip()
 
         doc_types_list = request.form.getlist('file_doc_type[]')
         valid_files = []
@@ -2497,6 +2825,7 @@ def log_visit(patient_id):
                         "document_type": f_doc_type
                     }).execute()
 
+            # Automatically mark active queue item Completed so waiting count drops by 1
             try:
                 db.table('appointments').update({"status": "Completed"}).eq('user_id', uid).eq('patient_id', patient_id).eq('appointment_date', str(date.today())).in_('status', ['Waiting', 'In Consultation']).execute()
             except Exception:
@@ -2658,11 +2987,18 @@ def log_visit(patient_id):
                         </div>
                     </div>
                     <div class="row">
-                        <div class="col-md-6 mb-3">
+                        <div class="col-md-4 mb-3">
                             <label class="form-label">Consultation Fee (₹)</label>
                             <input type="number" name="consultation_fee" class="form-control" placeholder="500" value="500">
                         </div>
-                        <div class="col-md-6 mb-3">
+                        <div class="col-md-4 mb-3">
+                            <label class="form-label">Payment Mode</label>
+                            <select name="payment_mode" class="form-select">
+                                <option value="UPI">UPI / QR</option>
+                                <option value="Cash">Cash</option>
+                            </select>
+                        </div>
+                        <div class="col-md-4 mb-3">
                             <label class="form-label">Payment Status</label>
                             <select name="payment_status" class="form-select">
                                 <option value="Paid">Paid</option>
@@ -2670,7 +3006,7 @@ def log_visit(patient_id):
                             </select>
                         </div>
                     </div>
-                    <button type="submit" class="btn btn-primary w-100">Save Consultation & Process All Reports</button>
+                    <button type="submit" class="btn btn-primary w-100">Save Consultation & Complete Queue Token</button>
                 </form>
             </div>
         </div>
