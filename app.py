@@ -11,7 +11,7 @@ import requests
 from datetime import date
 from functools import wraps
 from PIL import Image
-from flask import Flask, redirect, render_template_string, request, session, url_for
+from flask import Flask, jsonify, redirect, render_template_string, request, session, url_for
 from supabase import Client, create_client
 from werkzeug.utils import secure_filename
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -57,19 +57,28 @@ KNOWN_MEDICINE_SALTS = {
     "grilinctus": "Dextromethorphan + Chlorpheniramine + Guaifenesin",
     "ondem": "Ondansetron",
     "cetirizine": "Cetirizine",
+    "levodopa": "Levodopa (often with Carbidopa or Benserazide)",
+    "levadopa": "Levodopa (often with Carbidopa or Benserazide)",
+    "syndopa": "Levodopa + Carbidopa",
+    "madopar": "Levodopa + Benserazide",
 }
 
 _SALT_CACHE = {}
 
 
 def get_db():
-    """Attaches the logged-in doctor's Supabase JWT so RLS policies never block inserts/updates."""
+    """Returns a Supabase client with the logged-in doctor's JWT when available."""
     token = session.get("access_token")
     if token:
         try:
-            supabase.postgrest.auth(token)
+            authed = create_client(SUPABASE_URL, SUPABASE_KEY)
+            authed.postgrest.auth(token)
+            return authed
         except Exception:
-            pass
+            try:
+                supabase.postgrest.auth(token)
+            except Exception:
+                pass
     return supabase
 
 
@@ -210,8 +219,8 @@ def extract_rx_entries_from_notes(notes_text):
 
 def build_medicine_repetition_stats(patient_visits, clinic_visits):
     """Computes per-patient and clinic-wide counts for prescribed medicines AND active salts."""
-    patient_med_history = {}   # norm_key -> {"display": ..., "salt": ..., "count": int, "dates": [...]}
-    patient_salt_history = {}  # salt_norm -> {"salt": ..., "count": int, "brands": [...], "dates": [...]}
+    patient_med_history = {}
+    patient_salt_history = {}
 
     for v in (patient_visits or []):
         v_date = str(v.get('visit_date') or v.get('created_at') or '')[:10]
@@ -248,8 +257,8 @@ def build_medicine_repetition_stats(patient_visits, clinic_visits):
                     s_entry["dates"].append(v_date)
                     seen_salt_in_visit.add(v_date)
 
-    clinic_med_counts = {}   # norm_key -> {"display": ..., "count": int}
-    clinic_salt_counts = {}  # salt_norm -> {"salt": ..., "count": int}
+    clinic_med_counts = {}
+    clinic_salt_counts = {}
 
     for v in (clinic_visits or []):
         for item in extract_rx_entries_from_notes(v.get('notes') or ''):
@@ -561,6 +570,17 @@ def render_page(body_content, **kwargs):
     </html>
     """
     return render_template_string(html, **kwargs)
+
+
+@app.route('/api/find-salt', methods=['POST'])
+@login_required
+def api_find_salt():
+    data = request.get_json(silent=True) or {}
+    med_name = (data.get('med_name') or '').strip()
+    if not med_name:
+        return jsonify({"ok": False, "salt": ""})
+    salt = resolve_medicine_salt(med_name)
+    return jsonify({"ok": bool(salt), "salt": salt})
 
 
 @app.route('/switch-mode', methods=['POST'])
@@ -2347,7 +2367,6 @@ def log_visit(patient_id):
         patient = p_res.data[0]
         patient_name = patient['name']
 
-        # Check recent visits for same-day warning, 1-click "Repeat Last Rx", and medicine/salt repetition counts
         v_check = db.table('visits').select('id, created_at, visit_date, notes').eq('patient_id', patient_id).order('created_at', desc=True).limit(25).execute()
         patient_visits_list = v_check.data or []
         today_str = str(date.today())
@@ -2363,7 +2382,6 @@ def log_visit(patient_id):
                 last_rx_items = extracted
                 break
 
-        # Build self-learning medicine autocomplete list + clinic-wide medicine/salt repetition counts
         med_suggestions = {
             "Tab. Paracetamol 650mg", "Tab. Crocin 650mg", "Tab. Dolo 650mg",
             "Tab. Pan-D 40mg", "Tab. Augmentin 625mg", "Tab. Azithral 500mg",
@@ -2371,7 +2389,7 @@ def log_visit(patient_id):
             "Tab. Telma 40mg", "Tab. Glycomet-GP 1", "Cap. Becosules Z",
             "Syp. Grilinctus 100ml", "Tab. Ondem 4mg", "Tab. Pantop 40mg",
             "Tab. Combiflam", "Tab. Cetirizine 10mg", "Tab. Amoxyclav 625mg",
-            "Tab. Metformin 500mg"
+            "Tab. Metformin 500mg", "Tab. Syndopa 110mg"
         }
         clinic_visits_list = []
         try:
@@ -2554,7 +2572,10 @@ def log_visit(patient_id):
                         <div id="rxContainer">
                             <div class="row g-2 mb-2 rx-row">
                                 <div class="col-md-5">
-                                    <input type="text" name="med_name[]" list="clinicMedList" class="form-control form-control-sm med-name-input" placeholder="Type medicine (e.g. Tab. Crocin 650mg or Tab. Dolo 650mg)" oninput="checkMedRepetition(this)" onchange="checkMedRepetition(this)">
+                                    <div class="input-group input-group-sm">
+                                        <input type="text" name="med_name[]" list="clinicMedList" class="form-control med-name-input" placeholder="Type medicine (e.g. Tab. Crocin 650mg or Levodopa)" oninput="checkMedRepetition(this)" onchange="checkMedRepetition(this)">
+                                        <button type="button" class="btn btn-outline-secondary" onclick="lookupSaltForRow(this)">Find Salt</button>
+                                    </div>
                                     <div class="small text-muted salt-preview mt-1" style="font-size:0.78rem;"></div>
                                 </div>
                                 <div class="col-md-2">
@@ -2691,7 +2712,7 @@ def log_visit(patient_id):
             if (saltPreviewEl) {{
                 saltPreviewEl.innerHTML = detectedSalt
                     ? `Salt: <strong>${{detectedSalt}}</strong>`
-                    : (norm.length >= 3 ? 'Salt: <em>Auto-resolved by AI on save</em>' : '');
+                    : (norm.length >= 3 ? 'Salt: <em>Click "Find Salt" or auto-resolved on save</em>' : '');
             }}
 
             if (!norm || norm.length < 3) {{
@@ -2738,6 +2759,43 @@ def log_visit(patient_id):
                 alertBox.style.display = 'block';
             }} else {{
                 alertBox.style.display = 'none';
+            }}
+        }}
+
+        async function lookupSaltForRow(btnEl) {{
+            const rowEl = btnEl.closest('.rx-row');
+            const inputEl = rowEl ? rowEl.querySelector('.med-name-input') : null;
+            const saltPreviewEl = rowEl ? rowEl.querySelector('.salt-preview') : null;
+            if (!inputEl) return;
+
+            const medVal = inputEl.value.trim();
+            if (!medVal) return;
+
+            const known = findKnownSalt(medVal);
+            if (known) {{
+                if (saltPreviewEl) saltPreviewEl.innerHTML = `Salt: <strong>${{known}}</strong>`;
+                checkMedRepetition(inputEl);
+                return;
+            }}
+
+            if (saltPreviewEl) saltPreviewEl.innerHTML = 'Salt: <em>Looking up...</em>';
+            try {{
+                const resp = await fetch('/api/find-salt', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ med_name: medVal }})
+                }});
+                const resJson = await resp.json();
+                const foundSalt = (resJson && resJson.salt) ? resJson.salt : '';
+                if (foundSalt) {{
+                    knownSalts[normalizeMed(medVal)] = foundSalt;
+                    if (saltPreviewEl) saltPreviewEl.innerHTML = `Salt: <strong>${{foundSalt}}</strong>`;
+                }} else {{
+                    if (saltPreviewEl) saltPreviewEl.innerHTML = 'Salt: <em>Not found — check spelling or Gemini key</em>';
+                }}
+                checkMedRepetition(inputEl);
+            }} catch (e) {{
+                if (saltPreviewEl) saltPreviewEl.innerHTML = 'Salt: <em>Lookup failed</em>';
             }}
         }}
 
