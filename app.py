@@ -592,9 +592,58 @@ def render_page(body_content, **kwargs):
         <title>{clinic_brand} | ClinicDesk SaaS</title>
         <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
         <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+        <style>
+            .standee-6x4 {{
+                width: 6in;
+                height: 4in;
+                max-width: 100%;
+                margin: 0 auto;
+                box-sizing: border-box;
+                background: #ffffff;
+                border: 2px solid #0d6efd;
+                border-radius: 12px;
+                padding: 0.25in;
+                display: flex;
+                flex-direction: column;
+                justify-content: space-between;
+                align-items: center;
+                text-align: center;
+            }}
+            @media print {{
+                @page {{
+                    size: 6in 4in;
+                    margin: 0;
+                }}
+                body * {{
+                    visibility: hidden;
+                }}
+                #standeePrintArea, #standeePrintArea * {{
+                    visibility: visible;
+                }}
+                #standeePrintArea {{
+                    position: fixed;
+                    left: 0;
+                    top: 0;
+                    width: 6in;
+                    height: 4in;
+                    margin: 0;
+                    padding: 0;
+                }}
+                .standee-6x4 {{
+                    width: 6in !important;
+                    height: 4in !important;
+                    max-width: 6in !important;
+                    border: 1px solid #0d6efd;
+                    border-radius: 0;
+                }}
+                .no-print {{
+                    display: none !important;
+                }}
+            }}
+        </style>
     </head>
     <body class="bg-light">
-        <nav class="navbar navbar-dark bg-primary shadow-sm mb-4">
+        <nav class="navbar navbar-dark bg-primary shadow-sm mb-4 no-print">
             <div class="container">
                 <a class="navbar-brand fw-bold" href="/">🏥 {clinic_brand}</a>
                 <div class="d-flex align-items-center flex-wrap gap-1">
@@ -1355,7 +1404,7 @@ def index():
             </tr>
             """
         incoming_inbox_card = f"""
-        <div class="card shadow-sm border-success mb-4">
+        <div class="card shadow-sm border-success mb-4 no-print">
             <div class="card-header bg-success text-white py-2 d-flex justify-content-between align-items-center">
                 <h6 class="mb-0 fw-bold">📥 Incoming AyuPulse Pre-Visit Reports ({len(incoming_handoffs)} Ready)</h6>
                 <span class="badge bg-light text-success">Submitted by Patients (No Login Needed)</span>
@@ -1395,13 +1444,10 @@ def index():
     recent_rows = ""
     if recent_patients:
         for p in recent_patients:
-            abha_badge = f'<span class="badge bg-light text-dark border">{p["abha_id"]}</span>' if p.get('abha_id') else '<span class="text-muted small">—</span>'
             recent_rows += f"""
             <tr>
                 <td>{p['name']}</td>
                 <td>{p['phone']}</td>
-                <td>{abha_badge}</td>
-                <td>{p.get('age', 'N/A')}</td>
                 <td class="text-end">
                     <form method="POST" action="/queue/quick-add/{p['id']}" class="d-inline me-1">
                         <button type="submit" class="btn btn-sm btn-success">+ Queue</button>
@@ -1411,11 +1457,11 @@ def index():
             </tr>
             """
     else:
-        recent_rows = '<tr><td colspan="5" class="text-center text-muted py-3">No recent patients registered yet.</td></tr>'
+        recent_rows = '<tr><td colspan="3" class="text-center text-muted py-3">No recent patients registered yet.</td></tr>'
 
     if role_mode == 'doctor':
         mode_switcher_card = """
-        <div class="card shadow-sm border-primary mb-4">
+        <div class="card shadow-sm border-primary mb-4 no-print">
             <div class="card-body py-3 d-flex justify-content-between align-items-center flex-wrap gap-3">
                 <div>
                     <span class="badge bg-primary me-2">🩺 Solo Clinic / Doctor Mode Active</span>
@@ -1446,9 +1492,11 @@ def index():
         </div>
         """
         revenue_quick_btn = '<a href="/revenue" class="btn btn-outline-dark">💰 View Financial Reports</a>'
+        qr_standee_section = ""
+        qr_script = ""
     else:
         mode_switcher_card = """
-        <div class="card shadow-sm border-warning bg-warning-subtle mb-4">
+        <div class="card shadow-sm border-warning bg-warning-subtle mb-4 no-print">
             <div class="card-body py-3 d-flex justify-content-between align-items-center flex-wrap gap-3">
                 <div>
                     <span class="badge bg-warning text-dark me-2">🖥️ Reception / Front-Desk Mode Active</span>
@@ -1473,19 +1521,58 @@ def index():
         </div>
         """
         revenue_quick_btn = ""
+        qr_standee_section = f"""
+        <div class="col-md-4">
+            <div class="card shadow-sm border-primary-subtle p-4 h-100 text-center no-print">
+                <h5 class="text-primary mb-1">📱 Clinic Self Check-In QR</h5>
+                <p class="small text-muted mb-2">Standee Size: <strong>6" × 4" Inches</strong>. Patients scan to join queue.</p>
+                <div id="clinicQrBox" class="d-flex justify-content-center my-2"></div>
+                <div class="small text-muted text-break mb-3">{qr_checkin_url}</div>
+                <div class="d-grid gap-2">
+                    <a href="/checkin/{clinic_slug}" target="_blank" class="btn btn-sm btn-primary">🔗 Open Patient Check-In Page</a>
+                    <button type="button" onclick="window.print()" class="btn btn-sm btn-outline-secondary">🖨️ Print 6"×4" Standee</button>
+                </div>
+            </div>
+        </div>
+        <div id="standeePrintArea" class="col-12 mt-4">
+            <div class="standee-6x4 shadow-sm">
+                <div>
+                    <div class="fw-bold text-primary" style="font-size: 1.05rem;">🏥 {clinic_name}</div>
+                    <div class="small text-muted">Dr. {doctor_name} • Scan for Instant Token</div>
+                </div>
+                <div id="standeeQrBox" class="d-flex justify-content-center my-1"></div>
+                <div>
+                    <div class="small fw-semibold text-dark">Scan QR to Enter Name & Mobile</div>
+                    <div class="text-muted" style="font-size: 0.72rem;">6" × 4" Inches Standee • {qr_checkin_url}</div>
+                </div>
+            </div>
+        </div>
+        """
+        qr_script = f"""
+        new QRCode(document.getElementById("clinicQrBox"), {{
+            text: "{qr_checkin_url}",
+            width: 130,
+            height: 130
+        }});
+        new QRCode(document.getElementById("standeeQrBox"), {{
+            text: "{qr_checkin_url}",
+            width: 115,
+            height: 115
+        }});
+        """
 
     alert_banner = ""
     if pin_error == '1':
-        alert_banner = '<div class="alert alert-danger py-2">❌ Incorrect Doctor PIN. Default PIN is <strong>1234</strong> unless changed by the doctor.</div>'
+        alert_banner = '<div class="alert alert-danger py-2 no-print">❌ Incorrect Doctor PIN. Default PIN is <strong>1234</strong> unless changed by the doctor.</div>'
     elif pin_error == '2':
-        alert_banner = '<div class="alert alert-danger py-2">❌ Please enter a valid 4-digit numeric PIN.</div>'
+        alert_banner = '<div class="alert alert-danger py-2 no-print">❌ Please enter a valid 4-digit numeric PIN.</div>'
     elif pin_saved == '1':
-        alert_banner = '<div class="alert alert-success py-2">✅ Doctor PIN updated successfully!</div>'
+        alert_banner = '<div class="alert alert-success py-2 no-print">✅ Doctor PIN updated successfully!</div>'
     elif queued_ok == '1':
-        alert_banner = '<div class="alert alert-success py-2">✅ Patient added to Today\'s Waiting Queue!</div>'
+        alert_banner = '<div class="alert alert-success py-2 no-print">✅ Patient added to Today\'s Waiting Queue!</div>'
 
     body = f"""
-    <div class="row mb-3">
+    <div class="row mb-3 no-print">
         <div class="col-md-12">
             <h2 class="fw-bold text-primary">🏥 {clinic_name} — Workspace Dashboard</h2>
             <p class="text-muted mb-2">Welcome back, <strong>{doctor_name}</strong>! Live operational overview for today ({today_str}) • Currently Waiting: <strong>{waiting_now}</strong>.</p>
@@ -1496,7 +1583,7 @@ def index():
     {incoming_inbox_card}
     {mode_switcher_card}
 
-    <div class="row g-4 mb-4">
+    <div class="row g-4 mb-4 no-print">
         <div class="col-md-3">
             <div class="card shadow-sm border-0 bg-primary text-white p-3">
                 <div class="card-body">
@@ -1526,7 +1613,7 @@ def index():
     </div>
 
     <div class="row g-4 mb-4">
-        <div class="col-md-4">
+        <div class="col-md-4 no-print">
             <div class="card shadow-sm p-4 h-100">
                 <h5 class="text-primary mb-3">⚡ Quick Actions</h5>
                 <div class="d-grid gap-2">
@@ -1545,20 +1632,9 @@ def index():
             </div>
         </div>
 
-        <div class="col-md-4">
-            <div class="card shadow-sm border-primary-subtle p-4 h-100 text-center">
-                <h5 class="text-primary mb-1">📱 Clinic Self Check-In QR</h5>
-                <p class="small text-muted mb-3">Patients scan to enter Name & Mobile and join the queue automatically.</p>
-                <div id="clinicQrBox" class="d-flex justify-content-center my-2"></div>
-                <div class="small text-muted text-break mb-3">{qr_checkin_url}</div>
-                <div class="d-grid gap-2">
-                    <a href="/checkin/{clinic_slug}" target="_blank" class="btn btn-sm btn-primary">🔗 Open Patient Check-In Page</a>
-                    <button type="button" onclick="window.print()" class="btn btn-sm btn-outline-secondary">🖨️ Print Desk QR Standee</button>
-                </div>
-            </div>
-        </div>
+        {qr_standee_section}
 
-        <div class="col-md-4">
+        <div class="col-md-4 no-print">
             <div class="card shadow-sm h-100">
                 <div class="card-header bg-white py-3">
                     <h5 class="mb-0 text-primary">Recent Patients</h5>
@@ -1581,11 +1657,7 @@ def index():
         </div>
     </div>
     <script>
-        new QRCode(document.getElementById("clinicQrBox"), {{
-            text: "{qr_checkin_url}",
-            width: 145,
-            height: 145
-        }});
+        {qr_script}
         function copyTriageLink() {{
             navigator.clipboard.writeText("{ayupulse_triage_link}");
             document.getElementById("triageCopyMsg").style.display = "block";
