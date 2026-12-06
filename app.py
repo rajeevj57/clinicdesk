@@ -72,6 +72,87 @@ def get_clinic_info(user_id):
     return {"clinic_name": "ClinicDesk", "doctor_name": "Doctor", "doctor_pin": "1234"}
 
 
+def normalize_med_key(med_label):
+    """Normalizes medicine name for consistent repetition counting (e.g., 'Tab. Crocin 650mg' -> 'crocin 650mg')."""
+    s = re.sub(r'\b(tab|cap|syp|inj|drop|drops|gel|cream|oint|ointment)\.?\s*', '', str(med_label or '').lower())
+    s = re.sub(r'[^a-z0-9\s]+', ' ', s)
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def extract_rx_entries_from_notes(notes_text):
+    """Extracts prescribed medicine names from a visit's notes block."""
+    items = []
+    for line in (notes_text or '').splitlines():
+        m = re.match(r'^\d+\.\s*(.+?)\s+—\s+\[(.+?)\]\s+\((.+?)\)\s+for\s+(.+)$', line.strip())
+        if m:
+            items.append({
+                "name": m.group(1).strip(),
+                "dose": m.group(2).strip(),
+                "timing": m.group(3).strip(),
+                "dur": m.group(4).strip()
+            })
+    return items
+
+
+def build_medicine_repetition_stats(patient_visits, clinic_visits):
+    """Computes per-patient and clinic-wide counts for prescribed medicines (including Crocin)."""
+    patient_med_history = {}  # norm_key -> {"display": ..., "count": int, "dates": [...]}
+    for v in (patient_visits or []):
+        v_date = str(v.get('visit_date') or v.get('created_at') or '')[:10]
+        seen_in_visit = set()
+        for item in extract_rx_entries_from_notes(v.get('notes') or ''):
+            key = normalize_med_key(item["name"])
+            if not key:
+                continue
+            entry = patient_med_history.setdefault(key, {
+                "display": item["name"],
+                "count": 0,
+                "dates": []
+            })
+            entry["count"] += 1
+            if v_date and v_date not in seen_in_visit:
+                entry["dates"].append(v_date)
+                seen_in_visit.add(v_date)
+
+    clinic_med_counts = {}  # norm_key -> {"display": ..., "count": int}
+    for v in (clinic_visits or []):
+        for item in extract_rx_entries_from_notes(v.get('notes') or ''):
+            key = normalize_med_key(item["name"])
+            if not key:
+                continue
+            c_entry = clinic_med_counts.setdefault(key, {
+                "display": item["name"],
+                "count": 0
+            })
+            c_entry["count"] += 1
+
+    # Ensure 'crocin' is always surfaced if present anywhere or with zero baseline context
+    crocin_patient = {"count": 0, "dates": [], "display": "Crocin"}
+    for key, val in patient_med_history.items():
+        if "crocin" in key:
+            crocin_patient["count"] += val["count"]
+            crocin_patient["dates"].extend(val["dates"])
+            crocin_patient["display"] = val["display"]
+
+    crocin_clinic_count = 0
+    for key, val in clinic_med_counts.items():
+        if "crocin" in key:
+            crocin_clinic_count += val["count"]
+
+    top_clinic_meds = sorted(
+        clinic_med_counts.values(),
+        key=lambda x: x["count"],
+        reverse=True
+    )[:6]
+
+    return {
+        "patient_med_history": patient_med_history,
+        "crocin_patient": crocin_patient,
+        "crocin_clinic_count": crocin_clinic_count,
+        "top_clinic_meds": top_clinic_meds
+    }
+
+
 def generate_share_token(patient_id, phone):
     """Generates a deterministic, unguessable read-only share token per patient."""
     raw = f"{patient_id}:{phone}".encode("utf-8")
@@ -2107,49 +2188,43 @@ def log_visit(patient_id):
         patient = p_res.data[0]
         patient_name = patient['name']
 
-        # Check recent visits for same-day warning and 1-click "Repeat Last Rx"
-        v_check = db.table('visits').select('id, created_at, visit_date, notes').eq('patient_id', patient_id).order('created_at', desc=True).limit(10).execute()
+        # Check recent visits for same-day warning, 1-click "Repeat Last Rx", and medicine repetition counts
+        v_check = db.table('visits').select('id, created_at, visit_date, notes').eq('patient_id', patient_id).order('created_at', desc=True).limit(25).execute()
+        patient_visits_list = v_check.data or []
         today_str = str(date.today())
         todays_visit = next(
-            (v for v in (v_check.data or []) if str(v.get('visit_date', v.get('created_at', '')))[:10] == today_str),
+            (v for v in patient_visits_list if str(v.get('visit_date', v.get('created_at', '')))[:10] == today_str),
             None
         )
 
         last_rx_items = []
-        if v_check.data:
-            for prev_v in v_check.data:
-                prev_notes = prev_v.get('notes') or ''
-                if 'DIGITAL PRESCRIPTION (Rx):' in prev_notes:
-                    for line in prev_notes.splitlines():
-                        m = re.match(r'^\d+\.\s*(.+?)\s+—\s+\[(.+?)\]\s+\((.+?)\)\s+for\s+(.+)$', line.strip())
-                        if m:
-                            last_rx_items.append({
-                                "name": m.group(1).strip(),
-                                "dose": m.group(2).strip(),
-                                "timing": m.group(3).strip(),
-                                "dur": m.group(4).strip()
-                            })
-                    if last_rx_items:
-                        break
+        for prev_v in patient_visits_list:
+            extracted = extract_rx_entries_from_notes(prev_v.get('notes') or '')
+            if extracted:
+                last_rx_items = extracted
+                break
 
-        # Build self-learning 2-letter medicine autocomplete list from clinic's past prescriptions + common OPD drugs
+        # Build self-learning 2-letter medicine autocomplete list + clinic-wide medicine repetition counts
         med_suggestions = {
-            "Tab. Paracetamol 650mg", "Tab. Pan-D 40mg", "Tab. Augmentin 625mg",
-            "Tab. Azithral 500mg", "Tab. Allegra 120mg", "Tab. Montair LC",
-            "Tab. Zerodol-SP", "Tab. Telma 40mg", "Tab. Glycomet-GP 1",
-            "Cap. Becosules Z", "Syp. Grilinctus 100ml", "Tab. Ondem 4mg",
-            "Tab. Dolo 650mg", "Tab. Pantop 40mg", "Tab. Combiflam",
-            "Tab. Cetirizine 10mg", "Tab. Amoxyclav 625mg", "Tab. Metformin 500mg"
+            "Tab. Paracetamol 650mg", "Tab. Crocin 650mg", "Tab. Pan-D 40mg",
+            "Tab. Augmentin 625mg", "Tab. Azithral 500mg", "Tab. Allegra 120mg",
+            "Tab. Montair LC", "Tab. Zerodol-SP", "Tab. Telma 40mg",
+            "Tab. Glycomet-GP 1", "Cap. Becosules Z", "Syp. Grilinctus 100ml",
+            "Tab. Ondem 4mg", "Tab. Dolo 650mg", "Tab. Pantop 40mg",
+            "Tab. Combiflam", "Tab. Cetirizine 10mg", "Tab. Amoxyclav 625mg",
+            "Tab. Metformin 500mg"
         }
+        clinic_visits_list = []
         try:
-            all_v = db.table('visits').select('notes').eq('user_id', uid).order('created_at', desc=True).limit(60).execute()
-            for row in (all_v.data or []):
-                for line in (row.get('notes') or '').splitlines():
-                    m = re.match(r'^\d+\.\s*(.+?)\s+—\s+\[', line.strip())
-                    if m:
-                        med_suggestions.add(m.group(1).strip())
+            all_v = db.table('visits').select('notes, visit_date, created_at').eq('user_id', uid).order('created_at', desc=True).limit(120).execute()
+            clinic_visits_list = all_v.data or []
+            for row in clinic_visits_list:
+                for item in extract_rx_entries_from_notes(row.get('notes') or ''):
+                    med_suggestions.add(item["name"])
         except Exception:
             pass
+
+        rep_stats = build_medicine_repetition_stats(patient_visits_list, clinic_visits_list)
     except Exception as e:
         return f"<div style='padding:20px;font-family:sans-serif;'><h3>Database Error</h3><p>{str(e)}</p><a href='/'>Back to Dashboard</a></div>", 500
 
@@ -2259,6 +2334,21 @@ def log_visit(patient_id):
         if last_rx_items else ''
     )
 
+    crocin_pt = rep_stats["crocin_patient"]
+    crocin_dates_str = ", ".join(crocin_pt["dates"]) if crocin_pt["dates"] else "None"
+    crocin_banner = f"""
+    <div class="alert alert-info border-info py-2 px-3 small mb-3">
+        <strong>💊 Crocin / Paracetamol Frequency Tracker:</strong>
+        Given to <strong>{patient_name}</strong>: <strong>{crocin_pt['count']} time(s)</strong> (Dates: {crocin_dates_str})
+        &nbsp;|&nbsp; Across clinic recent visits: <strong>{rep_stats['crocin_clinic_count']} time(s)</strong>.
+    </div>
+    """
+
+    top_med_pills = "".join([
+        f'<span class="badge bg-white text-dark border me-1 mb-1">{m["display"]}: <strong>{m["count"]}x</strong></span>'
+        for m in rep_stats["top_clinic_meds"]
+    ]) or '<span class="text-muted small">No prior prescriptions logged yet.</span>'
+
     same_day_warning = ""
     if todays_visit:
         same_day_warning = f"""
@@ -2269,12 +2359,16 @@ def log_visit(patient_id):
         </div>
         """
 
+    rep_history_json = json.dumps(rep_stats["patient_med_history"])
+    clinic_counts_json = json.dumps(rep_stats["top_clinic_meds"])
+
     body = f"""
     <div class="row justify-content-center">
         <div class="col-md-9">
             <div class="card shadow-sm p-4">
                 <h3 class="mb-3 text-primary">🩺 Log Visit, Digital Rx & Scans for {patient_name}</h3>
                 {same_day_warning}
+                {crocin_banner}
                 {f'<div class="alert alert-danger">{error}</div>' if error else ''}
                 <form method="POST" enctype="multipart/form-data">
                     <div class="mb-3">
@@ -2296,7 +2390,7 @@ def log_visit(patient_id):
                         <div id="rxContainer">
                             <div class="row g-2 mb-2 rx-row">
                                 <div class="col-md-5">
-                                    <input type="text" name="med_name[]" list="clinicMedList" class="form-control form-control-sm" placeholder="Type 2 letters or pick medicine (e.g. Tab. Pan-D 40mg)">
+                                    <input type="text" name="med_name[]" list="clinicMedList" class="form-control form-control-sm med-name-input" placeholder="Type medicine (e.g. Tab. Crocin 650mg or Tab. Pan-D 40mg)" oninput="checkMedRepetition(this)" onchange="checkMedRepetition(this)">
                                 </div>
                                 <div class="col-md-2">
                                     <select name="med_dose[]" class="form-select form-select-sm">
@@ -2320,7 +2414,12 @@ def log_visit(patient_id):
                                 </div>
                             </div>
                         </div>
-                        <div class="row g-2 mt-1 align-items-center">
+                        <div id="medRepeatAlert" class="alert alert-warning py-1 px-2 small mt-2 mb-2" style="display:none;"></div>
+                        <div class="mt-2 pt-2 border-top small">
+                            <span class="fw-semibold text-secondary me-1">📊 Top Prescribed in Clinic:</span>
+                            {top_med_pills}
+                        </div>
+                        <div class="row g-2 mt-2 align-items-center">
                             <div class="col-auto">
                                 <label class="small fw-semibold text-secondary mb-0">📅 Follow-Up Review:</label>
                             </div>
@@ -2392,6 +2491,46 @@ def log_visit(patient_id):
     </div>
     <script>
         const previousRxData = {last_rx_json};
+        const patientMedHistory = {rep_history_json};
+        const clinicTopMeds = {clinic_counts_json};
+
+        function normalizeMed(str) {{
+            return (str || '')
+                .toLowerCase()
+                .replace(/\\b(tab|cap|syp|inj|drop|drops|gel|cream|oint|ointment)\\.?\\s*/g, '')
+                .replace(/[^a-z0-9\\s]+/g, ' ')
+                .replace(/\\s+/g, ' ')
+                .trim();
+        }}
+
+        function checkMedRepetition(inputEl) {{
+            const alertBox = document.getElementById('medRepeatAlert');
+            const norm = normalizeMed(inputEl.value);
+            if (!norm || norm.length < 3) {{
+                alertBox.style.display = 'none';
+                return;
+            }}
+            let totalPtCount = 0;
+            let datesFound = [];
+            let matchedLabel = inputEl.value.trim();
+
+            for (const [key, info] of Object.entries(patientMedHistory)) {{
+                if (key.includes(norm) || norm.includes(key)) {{
+                    totalPtCount += info.count;
+                    matchedLabel = info.display;
+                    if (info.dates) datesFound = datesFound.concat(info.dates);
+                }}
+            }}
+
+            if (totalPtCount > 0) {{
+                const uniqueDates = [...new Set(datesFound)].join(', ');
+                alertBox.innerHTML = `⚠️ <strong>${{matchedLabel}}</strong> was previously prescribed to this patient <strong>${{totalPtCount}} time(s)</strong> (Dates: ${{uniqueDates || 'on file'}}).`;
+                alertBox.style.display = 'block';
+            }} else {{
+                alertBox.style.display = 'none';
+            }}
+        }}
+
         function repeatLastRx() {{
             if (!previousRxData || !previousRxData.length) return;
             const container = document.getElementById('rxContainer');
@@ -2399,11 +2538,13 @@ def log_visit(patient_id):
             container.innerHTML = '';
             previousRxData.forEach(item => {{
                 const row = templateRow.cloneNode(true);
-                row.querySelector('input[name="med_name[]"]').value = item.name;
+                const nameInp = row.querySelector('input[name="med_name[]"]');
+                nameInp.value = item.name;
                 row.querySelector('select[name="med_dose[]"]').value = item.dose;
                 row.querySelector('select[name="med_timing[]"]').value = item.timing;
                 row.querySelector('input[name="med_duration[]"]').value = item.dur;
                 container.appendChild(row);
+                checkMedRepetition(nameInp);
             }});
         }}
         function addMedRow() {{
