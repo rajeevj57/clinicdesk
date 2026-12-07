@@ -425,10 +425,46 @@ def render_diagnosis_badges(raw_diag):
     return badges
 
 
-def extract_medical_file_with_ai(file_bytes, mime_type, document_type="Prescription"):
-    """Scan-aware medical OCR with radiology observation disclaimer and abnormal value alerts."""
+def _call_gemini_multimodal(parts, timeout=90):
+    """Calls Gemini with a list of text/inline_data parts across fallback models."""
     api_key = get_active_gemini_key()
     if not api_key:
+        return None, "AI API Key not configured."
+
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key
+    }
+    payload = {
+        "contents": [
+            {
+                "parts": parts
+            }
+        ]
+    }
+    models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    errors = []
+
+    for model_name in models_to_try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            result = response.json()
+            if "candidates" in result:
+                text = result["candidates"][0]["content"]["parts"][0]["text"]
+                return text, None
+            err_msg = result.get("error", {}).get("message", str(result))
+            errors.append(f"{model_name}: {err_msg}")
+        except Exception as e:
+            errors.append(f"{model_name}: {str(e)}")
+            time.sleep(1)
+
+    return None, " | ".join(errors)
+
+
+def extract_medical_file_with_ai(file_bytes, mime_type, document_type="Prescription"):
+    """Scan-aware medical OCR with radiology observation disclaimer and abnormal value alerts."""
+    if not get_active_gemini_key():
         return "AI API Key not configured.", "OCR skipped. Please verify GEMINI_API_KEY in server environment."
 
     file_bytes, mime_type = compress_image_for_ocr(file_bytes, mime_type)
@@ -450,70 +486,121 @@ def extract_medical_file_with_ai(file_bytes, mime_type, document_type="Prescript
             "NOTES: [All medications (include generic salt in brackets if visible), dosages, lab values (prefix out-of-range values with '⚠️ ABNORMAL:'), and doctor instructions clearly]"
         )
 
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": api_key
-    }
     encoded_data = base64.b64encode(file_bytes).decode('utf-8')
-
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": prompt_text},
-                    {
-                        "inline_data": {
-                            "mime_type": mime_type,
-                            "data": encoded_data
-                        }
-                    }
-                ]
+    parts = [
+        {"text": prompt_text},
+        {
+            "inline_data": {
+                "mime_type": mime_type,
+                "data": encoded_data
             }
-        ]
-    }
+        }
+    ]
 
-    models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
-    errors = []
+    text, err = _call_gemini_multimodal(parts, timeout=90)
+    if text:
+        diagnosis = "AI Extracted Report"
+        notes = text
 
-    for model_name in models_to_try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        try:
-            response = requests.post(url, headers=headers, json=payload, timeout=90)
-            result = response.json()
+        if "DIAGNOSIS:" in text and "NOTES:" in text:
+            seg = text.split("NOTES:", 1)
+            diag_part = seg[0].replace("DIAGNOSIS:", "").strip()
+            if diag_part:
+                clean_items = [
+                    re.sub(r'^[\*\-\•\#\s]+', '', line).replace('**', '').replace('*', '').strip()
+                    for line in diag_part.splitlines()
+                    if line.strip()
+                ]
+                clean_diag = ", ".join([item for item in clean_items if item])
+                if clean_diag:
+                    diagnosis = clean_diag[:97] + "..." if len(clean_diag) > 100 else clean_diag
+            notes = seg[1].strip()
 
-            if "candidates" in result:
-                text = result["candidates"][0]["content"]["parts"][0]["text"]
-                diagnosis = "AI Extracted Report"
-                notes = text
+        notes = clean_markdown_for_chart(notes)
 
-                if "DIAGNOSIS:" in text and "NOTES:" in text:
-                    parts = text.split("NOTES:")
-                    diag_part = parts[0].replace("DIAGNOSIS:", "").strip()
-                    if diag_part:
-                        clean_items = [
-                            re.sub(r'^[\*\-\•\#\s]+', '', line).replace('**', '').replace('*', '').strip()
-                            for line in diag_part.splitlines()
-                            if line.strip()
-                        ]
-                        clean_diag = ", ".join([item for item in clean_items if item])
-                        if clean_diag:
-                            diagnosis = clean_diag[:97] + "..." if len(clean_diag) > 100 else clean_diag
-                    notes = parts[1].strip()
+        if is_imaging_scan:
+            notes = f"⚠️ [AI Preliminary Image Observation — Verify with Radiologist Report]\n{notes}"
 
-                notes = clean_markdown_for_chart(notes)
+        return diagnosis, notes
 
-                if is_imaging_scan:
-                    notes = f"⚠️ [AI Preliminary Image Observation — Verify with Radiologist Report]\n{notes}"
+    return "General Consultation", f"Gemini API Error: {err}"
 
-                return diagnosis, notes
 
-            err_msg = result.get("error", {}).get("message", str(result))
-            errors.append(f"{model_name}: {err_msg}")
-        except Exception as e:
-            errors.append(f"{model_name}: {str(e)}")
-            time.sleep(1)
+def analyze_xray_and_report_comparison(processed_files):
+    """
+    When both an X-Ray image and a Lab/Radiology Report (PDF/image) are uploaded together,
+    independently inspects the X-Ray image first, extracts the lab/radiologist finding second,
+    and produces a structured comparison for the consulting doctor.
+    Returns (combined_diagnosis, comparison_notes) or (None, None) if not applicable.
+    """
+    xray_items = [item for item in processed_files if item[4] == "X-Ray"]
+    report_items = [item for item in processed_files if item[4] != "X-Ray"]
 
-    return "General Consultation", f"Gemini API Error: {' | '.join(errors)}"
+    if not xray_items or not report_items:
+        return None, None
+
+    if not get_active_gemini_key():
+        return None, None
+
+    parts = []
+    prompt_intro = (
+        "You are assisting a consulting physician. The patient brought BOTH:\n"
+        "1) One or more X-Ray image(s) (the black diagnostic radiograph)\n"
+        "2) One or more Lab / Radiologist Report file(s) (such as a PDF or report sheet)\n\n"
+        "IMPORTANT INSTRUCTIONS TO PREVENT BIAS:\n"
+        "- Step 1: First inspect the X-Ray image(s) on their own (visible region, clarity/quality, notable visual features or areas to double-check).\n"
+        "- Step 2: Extract the lab/radiologist doctor's written finding/impression from the report file(s).\n"
+        "- Step 3: Compare the Lab Doctor's Finding against the AI Visual Observation—highlight where they align, note any additional visual point or discrepancy for the consulting doctor to verify, and include a clear clinical disclaimer that this is assistive support only.\n\n"
+        "Respond strictly in this format:\n"
+        "DIAGNOSIS: [If abnormal or mismatch exists, start with 'ABNORMAL: <key finding> | <region/comparison>', otherwise '<region> — Lab & AI Review']\n"
+        "NOTES:\n"
+        "1. LAB DOCTOR'S FINDING (FROM REPORT):\n...\n"
+        "2. AI VISUAL OBSERVATION (FROM X-RAY IMAGE):\n...\n"
+        "3. DOCTOR VS. AI COMPARISON & ALIGNMENT CHECK:\n...\n"
+        "4. CLINICAL NOTE: Assistive screening summary for the consulting doctor; confirm with certified radiologist and clinical correlation."
+    )
+    parts.append({"text": prompt_intro})
+
+    for idx, orig_name, f_bytes, f_mime, f_doc_type in xray_items:
+        parts.append({"text": f"[Attached {f_doc_type} #{idx}: {orig_name}]"})
+        parts.append({
+            "inline_data": {
+                "mime_type": f_mime,
+                "data": base64.b64encode(f_bytes).decode("utf-8")
+            }
+        })
+
+    for idx, orig_name, f_bytes, f_mime, f_doc_type in report_items:
+        parts.append({"text": f"[Attached {f_doc_type} #{idx}: {orig_name}]"})
+        parts.append({
+            "inline_data": {
+                "mime_type": f_mime,
+                "data": base64.b64encode(f_bytes).decode("utf-8")
+            }
+        })
+
+    text, err = _call_gemini_multimodal(parts, timeout=90)
+    if not text:
+        return None, None
+
+    diagnosis = "X-Ray & Lab Report Comparison"
+    notes = text
+    if "DIAGNOSIS:" in text and "NOTES:" in text:
+        seg = text.split("NOTES:", 1)
+        diag_part = seg[0].replace("DIAGNOSIS:", "").strip()
+        if diag_part:
+            clean_items = [
+                re.sub(r'^[\*\-\•\#\s]+', '', line).replace('**', '').replace('*', '').strip()
+                for line in diag_part.splitlines()
+                if line.strip()
+            ]
+            clean_diag = ", ".join([item for item in clean_items if item])
+            if clean_diag:
+                diagnosis = clean_diag[:97] + "..." if len(clean_diag) > 100 else clean_diag
+        notes = seg[1].strip()
+
+    notes = clean_markdown_for_chart(notes)
+    return diagnosis, f"🔬 [X-Ray + Report Side-by-Side AI Comparison]\n{notes}"
 
 
 def render_attachments_gallery(prescriptions_list, max_height="140px", show_large_link=False):
@@ -2496,11 +2583,13 @@ def add_report_to_visit(visit_id):
                 existing_notes = (visit.get('notes') or '').strip()
                 existing_diag = (visit.get('diagnosis_tags') or '').strip()
                 appended_notes = []
+                processed_for_compare = []
 
                 for idx, file in enumerate(valid_files, 1):
                     raw_bytes = file.read()
                     raw_mime = file.content_type or 'image/jpeg'
                     file_bytes, mime_type = compress_image_for_ocr(raw_bytes, raw_mime)
+                    processed_for_compare.append((idx, file.filename, file_bytes, mime_type, document_type))
 
                     if use_ai_ocr and file_bytes:
                         ai_diag, ai_notes = extract_medical_file_with_ai(file_bytes, mime_type, document_type)
@@ -2523,6 +2612,13 @@ def add_report_to_visit(visit_id):
                         "prescription_url": public_url,
                         "document_type": document_type
                     }).execute()
+
+                if use_ai_ocr and len(processed_for_compare) >= 2:
+                    cmp_diag, cmp_notes = analyze_xray_and_report_comparison(processed_for_compare)
+                    if cmp_notes:
+                        appended_notes.append(cmp_notes)
+                        if cmp_diag and (not existing_diag or existing_diag == "General Consultation"):
+                            existing_diag = cmp_diag
 
                 if appended_notes:
                     joined_new = "\n\n".join(appended_notes)
@@ -2549,9 +2645,9 @@ def add_report_to_visit(visit_id):
                     <div class="mb-3">
                         <label class="form-label">Document Type</label>
                         <select name="document_type" class="form-select">
-                            <option value="Lab Report">Blood / Lab Report</option>
+                            <option value="Lab Report">Blood / Lab Report (PDF / Image)</option>
+                            <option value="X-Ray">X-Ray Image / Bone Scan</option>
                             <option value="Ultrasound">Ultrasound / Echo</option>
-                            <option value="X-Ray">X-Ray / Bone Scan</option>
                             <option value="MRI">MRI / CT Scan</option>
                             <option value="Prescription">Prescription</option>
                         </select>
@@ -2559,7 +2655,7 @@ def add_report_to_visit(visit_id):
                     <div class="mb-3">
                         <label class="form-label">Select One or Multiple Files (Images / PDFs)</label>
                         <input type="file" name="prescription_files" class="form-control" accept="image/*,.pdf" multiple required>
-                        <div class="form-text">Hold <strong>Ctrl</strong> (or select multiple photos on phone) to attach all pages/reports at once.</div>
+                        <div class="form-text">Hold <strong>Ctrl</strong> (or select multiple photos/PDFs on phone) to attach all pages/reports at once.</div>
                         <div class="form-check mt-2">
                             <input class="form-check-input" type="checkbox" name="use_ai_ocr" id="use_ai_ocr" value="1" checked>
                             <label class="form-check-label fw-semibold text-success" for="use_ai_ocr">
@@ -2867,6 +2963,13 @@ def log_visit(patient_id):
                     label = f"{f_doc_type} #{idx} ({file.filename})" if len(valid_files) > 1 else f"AI OCR Extracted {f_doc_type}"
                     ai_summaries.append(f"--- {label} ---\n{ai_notes}")
 
+            if use_ai_ocr and len(processed_files) >= 2:
+                cmp_diag, cmp_notes = analyze_xray_and_report_comparison(processed_files)
+                if cmp_notes:
+                    ai_summaries.append(cmp_notes)
+                    if cmp_diag and not request.form.get('diagnosis', '').strip():
+                        diagnosis = cmp_diag
+
             if ai_summaries:
                 combined_ai = "\n\n".join(ai_summaries)
                 notes = f"{notes}\n\n{combined_ai}" if notes else combined_ai
@@ -3031,17 +3134,17 @@ def log_visit(patient_id):
 
                     <div class="card bg-light border-secondary-subtle mb-3 p-3">
                         <div class="d-flex justify-content-between align-items-center mb-2">
-                            <span class="fw-bold text-dark">📎 Upload Prescriptions, Lab Reports & Scans</span>
+                            <span class="fw-bold text-dark">📎 Upload Prescriptions, Lab Reports (PDF) & X-Ray Images</span>
                             <button type="button" class="btn btn-sm btn-outline-success fw-semibold" onclick="addFileRow()">+ Add Another File</button>
                         </div>
                         <div id="fileRowsContainer">
                             <div class="row g-2 mb-2 file-upload-row align-items-center">
                                 <div class="col-md-4">
                                     <select name="file_doc_type[]" class="form-select form-select-sm">
+                                        <option value="X-Ray">X-Ray Image / Bone Scan</option>
+                                        <option value="Lab Report">Lab / Radiologist Report (PDF / Image)</option>
                                         <option value="Prescription">Prescription</option>
-                                        <option value="Lab Report">Blood / Lab Report</option>
                                         <option value="Ultrasound">Ultrasound / Echo</option>
-                                        <option value="X-Ray">X-Ray / Bone Scan</option>
                                         <option value="MRI">MRI / CT Scan</option>
                                     </select>
                                 </div>
@@ -3050,11 +3153,11 @@ def log_visit(patient_id):
                                 </div>
                             </div>
                         </div>
-                        <div class="form-text">Click <strong>+ Add Another File</strong> to attach 2, 3, or more reports one by one (or select multiple at once). Selecting X-Ray, Ultrasound, or MRI adds a radiologist verification note.</div>
+                        <div class="form-text">Upload <strong>both</strong> the X-Ray image (as <em>X-Ray</em>) and the lab report PDF (as <em>Lab Report</em>) using <strong>+ Add Another File</strong>—AI will extract both and compare Lab Doctor vs. AI visual observations side by side.</div>
                         <div class="form-check mt-2">
                             <input class="form-check-input" type="checkbox" name="use_ai_ocr" id="use_ai_ocr" value="1" checked>
                             <label class="form-check-label fw-semibold text-success" for="use_ai_ocr">
-                                🤖 Automatically Extract Diagnosis & Notes from All Uploaded Reports
+                                🤖 Extract Findings & Compare X-Ray vs. Lab Report with Gemini AI
                             </label>
                         </div>
                     </div>
