@@ -410,19 +410,101 @@ def clean_markdown_for_chart(text):
     return "\n".join(cleaned_lines).strip()
 
 
+def build_report_abnormal_tag(report_label, ai_diag):
+    """Builds a distinct per-report abnormal or normal tag so each submitted report's status is shown separately."""
+    clean_diag = (ai_diag or "Reviewed").strip()
+    if "ABNORMAL" in clean_diag.upper():
+        detail = re.sub(r'^ABNORMAL\s*:\s*', '', clean_diag, flags=re.IGNORECASE).strip()
+        return f"ABNORMAL [{report_label}]: {detail}"
+    return f"NORMAL [{report_label}]: {clean_diag}"
+
+
 def render_diagnosis_badges(raw_diag):
-    """Renders ABNORMAL findings as red alert badges and normal conditions as blue badges."""
+    """Renders each report's ABNORMAL or NORMAL status as a distinct separate badge."""
     if not raw_diag:
         return ""
     badges = ""
     for part in str(raw_diag).split('|'):
         p_clean = part.strip()
-        if p_clean:
-            if 'ABNORMAL' in p_clean.upper():
-                badges += f'<span class="badge bg-danger text-white me-1">⚠️ {p_clean}</span>'
-            else:
-                badges += f'<span class="badge bg-info text-dark me-1">{p_clean}</span>'
+        if not p_clean:
+            continue
+        upper_p = p_clean.upper()
+        if 'ABNORMAL' in upper_p:
+            badges += f'<span class="badge bg-danger text-white me-1 mb-1">⚠️ {p_clean}</span>'
+        elif upper_p.startswith('NORMAL ['):
+            badges += f'<span class="badge bg-success-subtle text-success border border-success me-1 mb-1">✅ {p_clean}</span>'
+        else:
+            badges += f'<span class="badge bg-info text-dark me-1 mb-1">{p_clean}</span>'
     return badges
+
+
+def render_visit_notes_with_report_alerts(notes_text):
+    """
+    Renders visit notes with per-report visual cards and separate abnormal/normal callouts
+    for every submitted report/scan so multi-report abnormalities are never buried together.
+    """
+    if not notes_text:
+        return '<p class="mt-2 mb-2 text-muted">No notes recorded.</p>'
+
+    blocks = re.split(r'(?=^---\s+.+?\s+---$)', str(notes_text).strip(), flags=re.MULTILINE)
+    html_parts = []
+
+    for blk in blocks:
+        blk_s = blk.strip()
+        if not blk_s:
+            continue
+
+        header_match = re.match(r'^---\s+(.+?)\s+---\s*\n?(.*)$', blk_s, flags=re.DOTALL)
+        if header_match:
+            report_title = header_match.group(1).strip()
+            report_body = header_match.group(2).strip()
+
+            abnormal_lines = []
+            formatted_lines = []
+            for line in report_body.splitlines():
+                line_s = line.strip()
+                if "ABNORMAL" in line_s.upper():
+                    clean_ab = re.sub(r'^[•\-\*\s]*(?:⚠️\s*)?ABNORMAL\s*:\s*', '', line_s, flags=re.IGNORECASE).strip()
+                    if clean_ab and "AI Preliminary Image Observation" not in clean_ab:
+                        abnormal_lines.append(clean_ab)
+                    formatted_lines.append(f'<div class="text-danger fw-semibold">{line}</div>')
+                else:
+                    formatted_lines.append(f'<div>{line}</div>')
+
+            if abnormal_lines:
+                ab_summary = "; ".join(abnormal_lines[:4])
+                status_banner = f"""
+                <div class="alert alert-danger py-1 px-2 mb-2 small fw-semibold">
+                    ⚠️ Abnormal Finding ({report_title}): {ab_summary}
+                </div>
+                """
+                border_cls = "border-danger"
+                header_cls = "bg-danger-subtle text-danger"
+            else:
+                status_banner = f"""
+                <div class="alert alert-success py-1 px-2 mb-2 small fw-semibold">
+                    ✅ No Abnormal Values Flagged ({report_title})
+                </div>
+                """
+                border_cls = "border-success-subtle"
+                header_cls = "bg-light text-dark"
+
+            body_html = "".join(formatted_lines)
+            html_parts.append(f"""
+            <div class="card {border_cls} mb-2">
+                <div class="card-header {header_cls} py-1 px-3 fw-bold small">
+                    📄 {report_title}
+                </div>
+                <div class="card-body py-2 px-3 small">
+                    {status_banner}
+                    <div>{body_html}</div>
+                </div>
+            </div>
+            """)
+        else:
+            html_parts.append(f'<p class="mt-2 mb-2" style="white-space: pre-line;">{blk_s}</p>')
+
+    return "".join(html_parts)
 
 
 def _call_gemini_multimodal(parts, timeout=90):
@@ -600,7 +682,7 @@ def analyze_xray_and_report_comparison(processed_files):
         notes = seg[1].strip()
 
     notes = clean_markdown_for_chart(notes)
-    return diagnosis, f"🔬 [X-Ray + Report Side-by-Side AI Comparison]\n{notes}"
+    return diagnosis, f"--- X-Ray + Report Side-by-Side AI Comparison ---\n{notes}"
 
 
 def render_attachments_gallery(prescriptions_list, max_height="140px", show_large_link=False):
@@ -747,6 +829,44 @@ def render_page(body_content, **kwargs):
     return render_template_string(html, **kwargs)
 
 
+@app.route('/api/checkin/status/<clinic_slug>/<int:appt_id>')
+def api_checkin_status(clinic_slug, appt_id):
+    """Returns exact live queue position for a specific checked-in token (counts ONLY patients ahead)."""
+    clinic = resolve_clinic_by_slug(clinic_slug)
+    if not clinic:
+        return jsonify({"ok": False}), 404
+    clinic_uid = str(clinic.get('user_id'))
+    today_str = str(date.today())
+    try:
+        today_appts = (
+            supabase.table('appointments')
+            .select('id, status, created_at')
+            .eq('user_id', clinic_uid)
+            .eq('appointment_date', today_str)
+            .order('created_at')
+            .order('id')
+            .execute()
+        ).data or []
+
+        my_idx = next((idx for idx, a in enumerate(today_appts) if a.get('id') == appt_id), None)
+        if my_idx is None:
+            return jsonify({"ok": False}), 404
+
+        my_status = today_appts[my_idx].get('status', 'Waiting')
+        waiting_ahead = sum(
+            1 for idx, a in enumerate(today_appts)
+            if idx < my_idx and a.get('status') in ('Waiting', 'In Consultation')
+        )
+        return jsonify({
+            "ok": True,
+            "token": my_idx + 1,
+            "status": my_status,
+            "waiting_ahead": waiting_ahead
+        })
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+
 @app.route('/checkin/<clinic_slug>', methods=['GET', 'POST'])
 def public_qr_checkin(clinic_slug):
     """Patient-facing mobile self-check-in page opened by scanning the clinic's QR code."""
@@ -761,6 +881,7 @@ def public_qr_checkin(clinic_slug):
 
     error = None
     assigned_token = None
+    assigned_appt_id = None
     waiting_ahead = 0
     patient_name = ""
     patient_phone = ""
@@ -800,35 +921,44 @@ def public_qr_checkin(clinic_slug):
 
                 today_appts = (
                     supabase.table('appointments')
-                    .select('id, patient_id, status')
+                    .select('id, patient_id, status, created_at')
                     .eq('user_id', clinic_uid)
                     .eq('appointment_date', today_str)
                     .order('created_at')
+                    .order('id')
                     .execute()
                 ).data or []
 
-                already_active = next(
-                    (idx + 1 for idx, a in enumerate(today_appts)
+                existing_idx = next(
+                    (idx for idx, a in enumerate(today_appts)
                      if a.get('patient_id') == patient_id and a.get('status') in ('Waiting', 'In Consultation')),
                     None
                 )
 
-                if already_active:
-                    assigned_token = already_active
+                if existing_idx is not None:
+                    assigned_token = existing_idx + 1
+                    assigned_appt_id = today_appts[existing_idx].get('id')
+                    # Count ONLY active patients who checked in BEFORE this patient
+                    waiting_ahead = sum(
+                        1 for idx, a in enumerate(today_appts)
+                        if idx < existing_idx and a.get('status') in ('Waiting', 'In Consultation')
+                    )
                 else:
-                    supabase.table('appointments').insert({
+                    ins_appt = supabase.table('appointments').insert({
                         "user_id": clinic_uid,
                         "patient_id": patient_id,
                         "appointment_date": today_str,
                         "time_slot": "QR Check-In",
                         "status": "Waiting",
                     }).execute()
+                    assigned_appt_id = ins_appt.data[0]['id'] if ins_appt.data else None
                     assigned_token = len(today_appts) + 1
+                    # Only patients already in today_appts with Waiting / In Consultation are ahead
+                    waiting_ahead = sum(
+                        1 for a in today_appts
+                        if a.get('status') in ('Waiting', 'In Consultation')
+                    )
 
-                waiting_ahead = sum(
-                    1 for a in today_appts
-                    if a.get('status') == 'Waiting' and a.get('patient_id') != patient_id
-                )
                 patient_phone = clean_phone
             except Exception as e:
                 error = f"Could not complete check-in: {str(e)}"
@@ -847,16 +977,51 @@ def public_qr_checkin(clinic_slug):
         current_waiting_count = 0
 
     if assigned_token is not None:
+        ahead_badge_html = (
+            '<span id="aheadBadge" class="badge bg-success fs-6">🎉 You are Next! (0 Patients Ahead)</span>'
+            if waiting_ahead == 0
+            else f'<span id="aheadBadge" class="badge bg-dark fs-6">Patients Waiting Ahead: {waiting_ahead}</span>'
+        )
+        live_poll_script = ""
+        if assigned_appt_id:
+            live_poll_script = f"""
+            <script>
+                setInterval(async () => {{
+                    try {{
+                        const r = await fetch('/api/checkin/status/{clinic_slug}/{assigned_appt_id}');
+                        const d = await r.json();
+                        if (!d.ok) return;
+                        const badge = document.getElementById('aheadBadge');
+                        if (!badge) return;
+                        if (d.status === 'Completed') {{
+                            badge.className = 'badge bg-secondary fs-6';
+                            badge.textContent = '✅ Consultation Completed';
+                        }} else if (d.status === 'In Consultation') {{
+                            badge.className = 'badge bg-primary fs-6';
+                            badge.textContent = '🩺 Doctor is Calling You Now!';
+                        }} else if (d.waiting_ahead === 0) {{
+                            badge.className = 'badge bg-success fs-6';
+                            badge.textContent = '🎉 You are Next! (0 Patients Ahead)';
+                        }} else {{
+                            badge.className = 'badge bg-dark fs-6';
+                            badge.textContent = 'Patients Waiting Ahead: ' + d.waiting_ahead;
+                        }}
+                    }} catch (e) {{}}
+                }}, 10000);
+            </script>
+            """
+
         status_block = f"""
         <div class="alert alert-success text-center p-4 rounded-3">
             <div class="text-uppercase small fw-bold text-success mb-1">Check-In Confirmed</div>
             <h1 class="display-3 fw-bold text-success mb-2">Token #{assigned_token}</h1>
             <p class="mb-1"><strong>Patient:</strong> {patient_name} ({patient_phone})</p>
             <p class="mb-2"><strong>Clinic:</strong> {clinic_name} — {doctor_name}</p>
-            <span class="badge bg-dark fs-6">Patients Waiting Ahead: {waiting_ahead}</span>
+            {ahead_badge_html}
             <p class="small text-muted mt-3 mb-0">Please stay seated in the waiting area. Your details are already live on the reception & doctor screen.</p>
         </div>
         <a href="/checkin/{clinic_slug}" class="btn btn-outline-primary w-100 mt-2">Register Another Family Member</a>
+        {live_poll_script}
         """
     else:
         status_block = f"""
@@ -2127,7 +2292,7 @@ def appointments_queue():
     p_res = db.table('patients').select('id, name, phone').eq('user_id', uid).order('name').execute()
     patients = p_res.data if p_res.data else []
 
-    a_res = db.table('appointments').select('*, patients(name, phone, id)').eq('user_id', uid).eq('appointment_date', selected_date).order('created_at').execute()
+    a_res = db.table('appointments').select('*, patients(name, phone, id)').eq('user_id', uid).eq('appointment_date', selected_date).order('created_at').order('id').execute()
     appointments = a_res.data if a_res.data else []
 
     waiting_count = sum(1 for a in appointments if a.get('status') == 'Waiting')
@@ -2475,6 +2640,7 @@ def patient_profile(patient_id):
             pay_status = v.get('payment_status', 'Paid')
             pay_badge = "bg-success" if pay_status == "Paid" else "bg-warning text-dark"
             diag_badges = render_diagnosis_badges(v.get('diagnosis_tags', ''))
+            formatted_notes_html = render_visit_notes_with_report_alerts(v.get('notes', ''))
 
             rx_list = v.get('prescriptions') or []
             rx_section = render_attachments_gallery(rx_list, max_height="140px", show_large_link=False)
@@ -2482,15 +2648,15 @@ def patient_profile(patient_id):
             visit_cards += f"""
             <div class="card shadow-sm mb-3">
                 <div class="card-body">
-                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
                         <h6 class="text-primary fw-bold mb-0">Visit Date: {visit_date}</h6>
-                        <div>
-                            <span class="badge bg-dark me-1">Fee: ₹{fee}</span>
-                            <span class="badge {pay_badge} me-2">{pay_status}</span>
+                        <div class="d-flex flex-wrap align-items-center">
+                            <span class="badge bg-dark me-1 mb-1">Fee: ₹{fee}</span>
+                            <span class="badge {pay_badge} me-2 mb-1">{pay_status}</span>
                             {diag_badges}
                         </div>
                     </div>
-                    <p class="mt-2 mb-2" style="white-space: pre-line;"><strong>Notes & Rx:</strong> {v.get('notes', 'No notes recorded.')}</p>
+                    {formatted_notes_html}
                     {rx_section}
                     <div class="mt-3 pt-2 border-top d-flex justify-content-end">
                         <a href="/visit/{v['id']}/add-report" class="btn btn-sm btn-outline-primary">➕ Add Another Report / Scan to This Visit</a>
@@ -2582,22 +2748,28 @@ def add_report_to_visit(visit_id):
             try:
                 existing_notes = (visit.get('notes') or '').strip()
                 existing_diag = (visit.get('diagnosis_tags') or '').strip()
+                existing_rx_count = len(
+                    db.table('prescriptions').select('id').eq('visit_id', visit_id).execute().data or []
+                )
+                diag_segments = [
+                    s.strip() for s in existing_diag.split('|')
+                    if s.strip() and s.strip() != "General Consultation"
+                ]
                 appended_notes = []
                 processed_for_compare = []
 
-                for idx, file in enumerate(valid_files, 1):
+                for offset, file in enumerate(valid_files, 1):
+                    idx = existing_rx_count + offset
                     raw_bytes = file.read()
                     raw_mime = file.content_type or 'image/jpeg'
                     file_bytes, mime_type = compress_image_for_ocr(raw_bytes, raw_mime)
                     processed_for_compare.append((idx, file.filename, file_bytes, mime_type, document_type))
 
+                    report_label = f"{document_type} #{idx} ({file.filename})"
                     if use_ai_ocr and file_bytes:
                         ai_diag, ai_notes = extract_medical_file_with_ai(file_bytes, mime_type, document_type)
-                        if not existing_diag or existing_diag == "General Consultation":
-                            existing_diag = ai_diag
-                        elif 'ABNORMAL' in ai_diag.upper() and 'ABNORMAL' not in existing_diag.upper():
-                            existing_diag = f"{ai_diag} | {existing_diag}"[:100]
-                        appended_notes.append(f"--- Additional {document_type} (#{idx}: {file.filename}) ---\n{ai_notes}")
+                        diag_segments.append(build_report_abnormal_tag(report_label, ai_diag))
+                        appended_notes.append(f"--- {report_label} ---\n{ai_notes}")
 
                     filename = secure_filename(file.filename) or f"report_{idx}.jpg"
                     file_path = f"visit_{visit_id}_{int(time.time())}_{idx}_{filename}"
@@ -2617,14 +2789,15 @@ def add_report_to_visit(visit_id):
                     cmp_diag, cmp_notes = analyze_xray_and_report_comparison(processed_for_compare)
                     if cmp_notes:
                         appended_notes.append(cmp_notes)
-                        if cmp_diag and (not existing_diag or existing_diag == "General Consultation"):
-                            existing_diag = cmp_diag
+                        if cmp_diag:
+                            diag_segments.append(build_report_abnormal_tag("X-Ray vs Report Check", cmp_diag))
 
-                if appended_notes:
+                if appended_notes or diag_segments:
                     joined_new = "\n\n".join(appended_notes)
-                    updated_notes = f"{existing_notes}\n\n{joined_new}" if existing_notes else joined_new
+                    updated_notes = f"{existing_notes}\n\n{joined_new}".strip() if existing_notes else joined_new
+                    updated_diag = " | ".join(diag_segments) if diag_segments else (existing_diag or "General Consultation")
                     db.table('visits').update({
-                        "diagnosis_tags": existing_diag,
+                        "diagnosis_tags": updated_diag,
                         "notes": updated_notes
                     }).eq('id', visit_id).eq('user_id', uid).execute()
 
@@ -2659,7 +2832,7 @@ def add_report_to_visit(visit_id):
                         <div class="form-check mt-2">
                             <input class="form-check-input" type="checkbox" name="use_ai_ocr" id="use_ai_ocr" value="1" checked>
                             <label class="form-check-label fw-semibold text-success" for="use_ai_ocr">
-                                🤖 Extract & Append Findings with Gemini AI Vision
+                                🤖 Extract & Append Separate Abnormal Findings with Gemini AI Vision
                             </label>
                         </div>
                     </div>
@@ -2696,17 +2869,18 @@ def public_patient_share(patient_id, token):
         for v in visits:
             visit_date = v.get('visit_date', v.get('created_at', ''))[:10]
             diag_badges = render_diagnosis_badges(v.get('diagnosis_tags', 'Consultation'))
+            formatted_notes_html = render_visit_notes_with_report_alerts(v.get('notes', ''))
             rx_list = v.get('prescriptions') or []
             rx_section = render_attachments_gallery(rx_list, max_height="200px", show_large_link=True)
 
             visit_cards += f"""
             <div class="card shadow-sm mb-3">
                 <div class="card-body">
-                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
                         <h6 class="text-primary fw-bold mb-0">Consultation Date: {visit_date}</h6>
-                        <div>{diag_badges}</div>
+                        <div class="d-flex flex-wrap">{diag_badges}</div>
                     </div>
-                    <p class="mt-2 mb-2" style="white-space: pre-line;"><strong>Clinical Summary & Prescription:</strong> {v.get('notes', 'No notes recorded.')}</p>
+                    {formatted_notes_html}
                     {rx_section}
                 </div>
             </div>
@@ -2777,6 +2951,7 @@ def print_patient_summary(patient_id):
             visit_date = v.get('visit_date', v.get('created_at', ''))[:10]
             fee = v.get('consultation_fee', 0)
             pay_status = v.get('payment_status', 'Paid')
+            formatted_notes_html = render_visit_notes_with_report_alerts(v.get('notes', ''))
             rx_html = ""
             for idx, rx in enumerate(v.get('prescriptions') or [], 1):
                 rx_url = rx['prescription_url']
@@ -2788,8 +2963,8 @@ def print_patient_summary(patient_id):
 
             visit_rows += f"""
             <div style="border-bottom: 1px solid #ddd; padding-bottom: 15px; margin-bottom: 15px;">
-                <p><strong>Date:</strong> {visit_date} | <strong>Diagnosis:</strong> {v.get('diagnosis_tags', 'N/A')} | <strong>Fee:</strong> ₹{fee} ({pay_status})</p>
-                <p style="white-space: pre-line;"><strong>Clinical Notes & Digital Prescription:</strong>\n{v.get('notes', 'No notes.')}</p>
+                <p><strong>Date:</strong> {visit_date} | <strong>Findings Summary:</strong> {v.get('diagnosis_tags', 'N/A')} | <strong>Fee:</strong> ₹{fee} ({pay_status})</p>
+                <div>{formatted_notes_html}</div>
                 <div>{rx_html}</div>
             </div>
             """
@@ -2939,14 +3114,17 @@ def log_visit(patient_id):
 
         doc_types_list = request.form.getlist('file_doc_type[]')
         valid_files = []
+        last_doc_type = document_type
         for idx_f, f in enumerate(files):
             if f and f.filename != '':
-                f_doc_type = doc_types_list[idx_f] if idx_f < len(doc_types_list) else document_type
-                valid_files.append((f, f_doc_type))
+                if idx_f < len(doc_types_list) and doc_types_list[idx_f]:
+                    last_doc_type = doc_types_list[idx_f]
+                valid_files.append((f, last_doc_type))
 
         try:
             processed_files = []
             ai_summaries = []
+            diag_segments = [diagnosis] if diagnosis else []
 
             for idx, (file, f_doc_type) in enumerate(valid_files, 1):
                 raw_bytes = file.read()
@@ -2954,30 +3132,29 @@ def log_visit(patient_id):
                 file_bytes, mime_type = compress_image_for_ocr(raw_bytes, raw_mime)
                 processed_files.append((idx, file.filename, file_bytes, mime_type, f_doc_type))
 
+                report_label = f"{f_doc_type} #{idx} ({file.filename})"
                 if use_ai_ocr and file_bytes:
                     ai_diag, ai_notes = extract_medical_file_with_ai(file_bytes, mime_type, f_doc_type)
-                    if not diagnosis:
-                        diagnosis = ai_diag
-                    elif 'ABNORMAL' in ai_diag.upper() and 'ABNORMAL' not in diagnosis.upper():
-                        diagnosis = f"{ai_diag} | {diagnosis}"[:100]
-                    label = f"{f_doc_type} #{idx} ({file.filename})" if len(valid_files) > 1 else f"AI OCR Extracted {f_doc_type}"
-                    ai_summaries.append(f"--- {label} ---\n{ai_notes}")
+                    diag_segments.append(build_report_abnormal_tag(report_label, ai_diag))
+                    ai_summaries.append(f"--- {report_label} ---\n{ai_notes}")
 
             if use_ai_ocr and len(processed_files) >= 2:
                 cmp_diag, cmp_notes = analyze_xray_and_report_comparison(processed_files)
                 if cmp_notes:
                     ai_summaries.append(cmp_notes)
-                    if cmp_diag and not request.form.get('diagnosis', '').strip():
-                        diagnosis = cmp_diag
+                    if cmp_diag:
+                        diag_segments.append(build_report_abnormal_tag("X-Ray vs Report Check", cmp_diag))
 
             if ai_summaries:
                 combined_ai = "\n\n".join(ai_summaries)
                 notes = f"{notes}\n\n{combined_ai}" if notes else combined_ai
 
+            final_diagnosis = " | ".join(diag_segments) if diag_segments else "General Consultation"
+
             v_res = db.table('visits').insert({
                 "user_id": uid,
                 "patient_id": patient_id,
-                "diagnosis_tags": diagnosis or "General Consultation",
+                "diagnosis_tags": final_diagnosis,
                 "notes": notes,
                 "consultation_fee": float(fee) if fee else 0,
                 "payment_status": payment_status
@@ -3141,23 +3318,23 @@ def log_visit(patient_id):
                             <div class="row g-2 mb-2 file-upload-row align-items-center">
                                 <div class="col-md-4">
                                     <select name="file_doc_type[]" class="form-select form-select-sm">
-                                        <option value="X-Ray">X-Ray Image / Bone Scan</option>
                                         <option value="Lab Report">Lab / Radiologist Report (PDF / Image)</option>
+                                        <option value="X-Ray">X-Ray Image / Bone Scan</option>
                                         <option value="Prescription">Prescription</option>
                                         <option value="Ultrasound">Ultrasound / Echo</option>
                                         <option value="MRI">MRI / CT Scan</option>
                                     </select>
                                 </div>
                                 <div class="col-md-8">
-                                    <input type="file" name="prescription_files" class="form-control form-control-sm" accept="image/*,.pdf" multiple>
+                                    <input type="file" name="prescription_files" class="form-control form-control-sm" accept="image/*,.pdf">
                                 </div>
                             </div>
                         </div>
-                        <div class="form-text">Upload <strong>both</strong> the X-Ray image (as <em>X-Ray</em>) and the lab report PDF (as <em>Lab Report</em>) using <strong>+ Add Another File</strong>—AI will extract both and compare Lab Doctor vs. AI visual observations side by side.</div>
+                        <div class="form-text">Click <strong>+ Add Another File</strong> to upload multiple reports/scans—each report's abnormal findings are extracted and shown separately on the patient chart.</div>
                         <div class="form-check mt-2">
                             <input class="form-check-input" type="checkbox" name="use_ai_ocr" id="use_ai_ocr" value="1" checked>
                             <label class="form-check-label fw-semibold text-success" for="use_ai_ocr">
-                                🤖 Extract Findings & Compare X-Ray vs. Lab Report with Gemini AI
+                                🤖 Extract Separate Abnormal Findings Per Report with Gemini AI
                             </label>
                         </div>
                     </div>
