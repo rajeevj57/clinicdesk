@@ -938,7 +938,6 @@ def public_qr_checkin(clinic_slug):
                 if existing_idx is not None:
                     assigned_token = existing_idx + 1
                     assigned_appt_id = today_appts[existing_idx].get('id')
-                    # Count ONLY active patients who checked in BEFORE this patient
                     waiting_ahead = sum(
                         1 for idx, a in enumerate(today_appts)
                         if idx < existing_idx and a.get('status') in ('Waiting', 'In Consultation')
@@ -953,7 +952,6 @@ def public_qr_checkin(clinic_slug):
                     }).execute()
                     assigned_appt_id = ins_appt.data[0]['id'] if ins_appt.data else None
                     assigned_token = len(today_appts) + 1
-                    # Only patients already in today_appts with Waiting / In Consultation are ahead
                     waiting_ahead = sum(
                         1 for a in today_appts
                         if a.get('status') in ('Waiting', 'In Consultation')
@@ -1602,19 +1600,38 @@ def index():
 
     today_str = str(date.today())
     try:
-        a_res = db.table('appointments').select('id, status').eq('user_id', uid).eq('appointment_date', today_str).execute()
+        a_res = (
+            db.table('appointments')
+            .select('id, status, patient_id, created_at, patients(id, name, phone)')
+            .eq('user_id', uid)
+            .eq('appointment_date', today_str)
+            .order('created_at')
+            .order('id')
+            .execute()
+        )
         today_rows = a_res.data if a_res.data else []
         today_appts = len(today_rows)
         waiting_now = sum(1 for r in today_rows if r.get('status') == 'Waiting')
     except Exception:
+        today_rows = []
         today_appts = 0
         waiting_now = 0
 
-    try:
-        recent_res = db.table('patients').select('*').eq('user_id', uid).order('created_at', desc=True).limit(5).execute()
-        recent_patients = recent_res.data if recent_res.data else []
-    except Exception:
-        recent_patients = []
+    recent_patients = []
+    seen_pids = set()
+    for row in today_rows:
+        if row.get('status') in ('Waiting', 'In Consultation'):
+            p_info = row.get('patients') or {}
+            pid = p_info.get('id') or row.get('patient_id')
+            if pid and pid not in seen_pids and p_info.get('name'):
+                seen_pids.add(pid)
+                recent_patients.append({
+                    'id': pid,
+                    'name': p_info.get('name'),
+                    'phone': p_info.get('phone') or ''
+                })
+        if len(recent_patients) >= 5:
+            break
 
     incoming_handoffs = []
     try:
@@ -1701,15 +1718,13 @@ def index():
                 <td>{p['name']}</td>
                 <td>{p['phone']}</td>
                 <td class="text-end">
-                    <form method="POST" action="/queue/quick-add/{p['id']}" class="d-inline me-1">
-                        <button type="submit" class="btn btn-sm btn-success">+ Queue</button>
-                    </form>
-                    <a href="/patient/{p['id']}" class="btn btn-sm btn-outline-primary">View Profile</a>
+                    <a href="/visit/new/{p['id']}" class="btn btn-sm btn-success me-1">🩺 Consult</a>
+                    <a href="/patient/{p['id']}" class="btn btn-sm btn-outline-primary">Profile</a>
                 </td>
             </tr>
             """
     else:
-        recent_rows = '<tr><td colspan="3" class="text-center text-muted py-3">No recent patients registered yet.</td></tr>'
+        recent_rows = '<tr><td colspan="3" class="text-center text-muted py-3">All patients seen! No pending patients in today\'s list.</td></tr>'
 
     if role_mode == 'doctor':
         mode_switcher_card = """
@@ -1888,8 +1903,9 @@ def index():
 
         <div class="col-md-4 no-print">
             <div class="card shadow-sm h-100">
-                <div class="card-header bg-white py-3">
-                    <h5 class="mb-0 text-primary">Recent Patients</h5>
+                <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+                    <h5 class="mb-0 text-primary">Today's Pending Patients</h5>
+                    <span class="badge bg-primary-subtle text-primary">{len(recent_patients)}</span>
                 </div>
                 <div class="card-body p-0">
                     <table class="table table-hover mb-0 align-middle">
@@ -2670,7 +2686,7 @@ def patient_profile(patient_id):
     abha_display = patient.get('abha_id') or ''
     attach_today_btn = (
         f'<a href="/visit/{todays_visit["id"]}/add-report" class="btn btn-primary w-100 mb-2">📎 Add Report to Today\'s Visit (No Extra Fee)</a>'
-        if todays_visit else ''
+        if todays_visit else ""
     )
     new_visit_btn_class = "btn btn-outline-success w-100 mb-2" if todays_visit else "btn btn-success w-100 mb-2"
 
@@ -3130,7 +3146,8 @@ def log_visit(patient_id):
                 raw_bytes = file.read()
                 raw_mime = file.content_type or 'image/jpeg'
                 file_bytes, mime_type = compress_image_for_ocr(raw_bytes, raw_mime)
-                processed_files.append((idx, file.filename, file_bytes, mime_type, f_doc_type))
+                processed_for_compare_item = (idx, file.filename, file_bytes, mime_type, f_doc_type)
+                processed_files.append(processed_for_compare_item)
 
                 report_label = f"{f_doc_type} #{idx} ({file.filename})"
                 if use_ai_ocr and file_bytes:
@@ -3177,7 +3194,6 @@ def log_visit(patient_id):
                         "document_type": f_doc_type
                     }).execute()
 
-            # Automatically mark active queue item Completed so waiting count drops by 1
             try:
                 db.table('appointments').update({"status": "Completed"}).eq('user_id', uid).eq('patient_id', patient_id).eq('appointment_date', str(date.today())).in_('status', ['Waiting', 'In Consultation']).execute()
             except Exception:
@@ -3191,7 +3207,7 @@ def log_visit(patient_id):
     last_rx_json = json.dumps(last_rx_items)
     repeat_rx_btn = (
         '<button type="button" class="btn btn-sm btn-success me-2" onclick="repeatLastRx()">🔁 Repeat Last Rx</button>'
-        if last_rx_items else ''
+        if last_rx_items else ""
     )
 
     crocin_pt = rep_stats["crocin_patient"]
@@ -3372,9 +3388,9 @@ def log_visit(patient_id):
         function normalizeMed(str) {{
             return (str || '')
                 .toLowerCase()
-                .replace(/\\b(tab|cap|syp|inj|drop|drops|gel|cream|oint|ointment)\\.?\\s*/g, '')
-                .replace(/[^a-z0-9\\s]+/g, ' ')
-                .replace(/\\s+/g, ' ')
+                .replace(/\b(tab|cap|syp|inj|drop|drops|gel|cream|oint|ointment)\.?\s*/g, '')
+                .replace(/[^a-z0-9\s]+/g, ' ')
+                .replace(/\s+/g, ' ')
                 .trim();
         }}
 
@@ -3404,7 +3420,7 @@ def log_visit(patient_id):
             }}
 
             if (!norm || norm.length < 3) {{
-                alertBox.style.display = 'none';
+                alertBox.style.display = "none";
                 return;
             }}
 
@@ -3444,9 +3460,9 @@ def log_visit(patient_id):
 
             if (messages.length > 0) {{
                 alertBox.innerHTML = '⚠️ ' + messages.join(' &nbsp;|&nbsp; ');
-                alertBox.style.display = 'block';
+                alertBox.style.display = "block";
             }} else {{
-                alertBox.style.display = 'none';
+                alertBox.style.display = "none";
             }}
         }}
 
