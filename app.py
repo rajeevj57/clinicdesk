@@ -1640,7 +1640,7 @@ def index():
             .select('id, payload, created_at')
             .eq('clinic_uid', uid)
             .order('created_at', desc=True)
-            .limit(10)
+            .limit(50)
             .execute()
         )
         incoming_handoffs = h_res.data if h_res.data else []
@@ -1970,7 +1970,9 @@ def ayupulse_import():
 
     if request.method == 'POST' and request.form.get('handoff_stage') != 'preview':
         name = (request.form.get('name') or 'AyuPulse Visitor').strip()
-        phone = (request.form.get('phone') or '').strip()
+        raw_phone = (request.form.get('phone') or '').strip()
+        digits_phone = "".join(filter(str.isdigit, raw_phone))
+        phone = digits_phone[-10:] if len(digits_phone) >= 10 else raw_phone
         age = request.form.get('age', '').strip()
         gender = request.form.get('gender', 'Other').strip()
         diagnosis = (request.form.get('diagnosis') or 'AyuPulse Pre-Visit Triage').strip()
@@ -1981,7 +1983,14 @@ def ayupulse_import():
         try:
             patient_id = None
             if phone:
-                existing = db.table('patients').select('id').eq('user_id', uid).eq('phone', phone).limit(1).execute()
+                existing = (
+                    db.table('patients')
+                    .select('id, phone')
+                    .eq('user_id', uid)
+                    .ilike('phone', f'%{phone}')
+                    .limit(1)
+                    .execute()
+                )
                 if existing.data:
                     patient_id = existing.data[0]['id']
 
@@ -2005,17 +2014,27 @@ def ayupulse_import():
             }).execute()
 
             if add_to_queue:
-                db.table('appointments').insert({
-                    "user_id": uid,
-                    "patient_id": patient_id,
-                    "appointment_date": str(date.today()),
-                    "time_slot": "AyuPulse Triage",
-                    "status": "Waiting"
-                }).execute()
+                existing_q = (
+                    db.table('appointments')
+                    .select('id')
+                    .eq('user_id', uid)
+                    .eq('patient_id', patient_id)
+                    .eq('appointment_date', str(date.today()))
+                    .in_('status', ['Waiting', 'In Consultation'])
+                    .execute()
+                )
+                if not existing_q.data:
+                    db.table('appointments').insert({
+                        "user_id": uid,
+                        "patient_id": patient_id,
+                        "appointment_date": str(date.today()),
+                        "time_slot": "AyuPulse Triage",
+                        "status": "Waiting"
+                    }).execute()
 
             if handoff_id:
                 try:
-                    db.table('ayupulse_handoffs').delete().eq('id', handoff_id).execute()
+                    db.table('ayupulse_handoffs').delete().eq('id', handoff_id).eq('clinic_uid', uid).execute()
                 except Exception:
                     pass
 
