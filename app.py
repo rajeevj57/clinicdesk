@@ -1765,6 +1765,14 @@ def render_landing_page():
       <span>&copy; ClinicDesk</span>
       <span><a href="/login" style="color:inherit;text-decoration:none;margin-right:14px;">Login</a><a href="/register" style="color:inherit;text-decoration:none;">Register</a></span>
     </div>
+  <footer>
+    <div class="container footer-inner">
+      <span>&copy; ClinicDesk &middot; support@hostlydesk.com &middot; +91 9810202447</span>
+      <span>
+        <a href="/login" style="color:inherit;text-decoration:none;margin-right:14px;">Login</a>
+        <a href="/register" style="color:inherit;text-decoration:none;">Register</a>
+      </span>
+    </div>
   </footer>
 </body>
 </html>"""
