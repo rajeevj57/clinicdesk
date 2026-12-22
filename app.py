@@ -1571,30 +1571,201 @@ def render_landing_page():
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ClinicDesk | ClinicDesk SaaS</title>
+  <title>ClinicDesk | Modern Clinic &amp; Patient Operations</title>
   <style>
-    body { font-family: Arial, sans-serif; margin: 0; background: #f4f7fb; color: #1f2937; }
-    header { background: #0d6efd; color: #fff; padding: 16px 32px; display: flex; justify-content: space-between; align-items: center; }
-    header a { color: #fff; text-decoration: none; margin-left: 14px; font-weight: 600; }
-    .hero { max-width: 820px; margin: 64px auto; padding: 0 24px; text-align: center; }
-    .hero h1 { font-size: 36px; margin-bottom: 12px; }
-    .hero p { font-size: 18px; color: #4b5563; line-height: 1.6; }
-    .cta { display: inline-block; margin-top: 24px; padding: 12px 24px; background: #0d6efd; color: #fff; border-radius: 6px; text-decoration: none; font-weight: 600; }
+    :root {
+      --bg: #f6f9fc;
+      --surface: #ffffff;
+      --ink: #0f172a;
+      --muted: #475569;
+      --primary: #0d6efd;
+      --primary-dark: #0b5ed7;
+      --border: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", Arial, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    .container { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+    }
+    .nav {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      height: 68px;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 20px;
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .brand-badge {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--primary);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-size: 18px;
+    }
+    .nav-actions { display: flex; gap: 10px; align-items: center; }
+    .btn {
+      display: inline-block;
+      padding: 10px 18px;
+      border-radius: 8px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .btn-ghost { color: var(--ink); border: 1px solid var(--border); background: #fff; }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover { background: var(--primary-dark); }
+    .hero {
+      padding: 64px 0 48px;
+      display: grid;
+      grid-template-columns: 1.25fr 0.9fr;
+      gap: 36px;
+      align-items: center;
+    }
+    .pill {
+      display: inline-block;
+      background: #e7f1ff;
+      color: var(--primary-dark);
+      font-weight: 600;
+      font-size: 12px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+    }
+    h1 { font-size: 42px; line-height: 1.15; margin: 0 0 14px; letter-spacing: -0.02em; }
+    .lead { font-size: 18px; color: var(--muted); margin: 0 0 24px; }
+    .hero-actions { display: flex; gap: 12px; flex-wrap: wrap; }
+    .preview-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+      box-shadow: 0 14px 34px rgba(15, 23, 42, 0.06);
+    }
+    .preview-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 12px 0;
+      border-bottom: 1px solid #f1f5f9;
+      font-size: 14px;
+    }
+    .preview-row:last-child { border-bottom: none; }
+    .tag {
+      background: #dcfce7;
+      color: #166534;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .features {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 18px;
+      padding: 16px 0 64px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 22px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 17px; }
+    .card p { margin: 0; color: var(--muted); font-size: 14px; }
+    footer {
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+      padding: 22px 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .footer-inner { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    @media (max-width: 820px) {
+      .hero { grid-template-columns: 1fr; padding-top: 40px; }
+      .features { grid-template-columns: 1fr; }
+      h1 { font-size: 32px; }
+    }
   </style>
 </head>
 <body>
   <header>
-    <div><strong>ClinicDesk</strong></div>
-    <div>
-      <a href="/login">Doctor Login</a>
-      <a href="/register">Register New Clinic</a>
+    <div class="container nav">
+      <a class="brand" href="/">
+        <span class="brand-badge">+</span>
+        <span>ClinicDesk</span>
+      </a>
+      <div class="nav-actions">
+        <a class="btn btn-ghost" href="/login">Doctor Login</a>
+        <a class="btn btn-primary" href="/register">Register New Clinic</a>
+      </div>
     </div>
   </header>
-  <section class="hero">
-    <h1>Modern Front-Office &amp; Patient Workflow for Clinics</h1>
-    <p>Manage appointments, patient visits, prescriptions, and clinic operations from one place.</p>
-    <a class="cta" href="/login">Login to ClinicDesk</a>
-  </section>
+
+  <main class="container">
+    <section class="hero">
+      <div>
+        <span class="pill">Clinic Front-Office &amp; EMR Platform</span>
+        <h1>Run appointments, visits, and records without desk chaos.</h1>
+        <p class="lead">
+          ClinicDesk keeps walk-in queues, doctor consultations, prescriptions, and report reviews
+          organized in one fast workspace.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="/login">Login to ClinicDesk</a>
+          <a class="btn btn-ghost" href="#features">Explore Features</a>
+        </div>
+      </div>
+
+      <div class="preview-card" aria-label="Sample clinic queue">
+        <div style="font-weight:700;margin-bottom:8px;">Today's Front Desk</div>
+        <div class="preview-row"><span>09:30 &middot; Aarav Mehta</span><span class="tag">In Consult</span></div>
+        <div class="preview-row"><span>09:45 &middot; Sunita Verma</span><span class="tag">Waiting</span></div>
+        <div class="preview-row"><span>10:00 &middot; Lab Report Review</span><span class="tag">Ready</span></div>
+      </div>
+    </section>
+
+    <section id="features" class="features">
+      <div class="card">
+        <h3>Queue &amp; Scheduling</h3>
+        <p>Track walk-ins, scheduled slots, and doctor handoffs without paper registers.</p>
+      </div>
+      <div class="card">
+        <h3>Visits &amp; Diagnostics</h3>
+        <p>Keep consultation notes, prescriptions, and X-ray or lab comparisons together.</p>
+      </div>
+      <div class="card">
+        <h3>Role-Based Access</h3>
+        <p>Separate doctor, front-desk, and clinic registration flows behind session auth.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <span>&copy; ClinicDesk</span>
+      <span><a href="/login" style="color:inherit;text-decoration:none;margin-right:14px;">Login</a><a href="/register" style="color:inherit;text-decoration:none;">Register</a></span>
+    </div>
+  </footer>
 </body>
 </html>"""
 
@@ -1603,16 +1774,7 @@ def render_landing_page():
 def index():
     if 'user' not in session or 'user_id' not in session:
         return render_landing_page()
-    db = get_db()
-    uid = session['user_id']
-    clinic_info = get_clinic_info(uid)
-    clinic_name = clinic_info['clinic_name']
-    doctor_name = clinic_info['doctor_name']
-    clinic_slug = clinic_info['clinic_slug']
-    session['clinic_name'] = clinic_name
-    session['doctor_name'] = doctor_name
-@login_required
-def index():
+    
     db = get_db()
     uid = session['user_id']
     clinic_info = get_clinic_info(uid)
