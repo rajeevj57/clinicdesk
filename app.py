@@ -1564,7 +1564,53 @@ def quick_add_to_queue(patient_id):
         return redirect(url_for('index'))
 
 
+
+def render_landing_page():
+    return """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ClinicDesk | ClinicDesk SaaS</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 0; background: #f4f7fb; color: #1f2937; }
+    header { background: #0d6efd; color: #fff; padding: 16px 32px; display: flex; justify-content: space-between; align-items: center; }
+    header a { color: #fff; text-decoration: none; margin-left: 14px; font-weight: 600; }
+    .hero { max-width: 820px; margin: 64px auto; padding: 0 24px; text-align: center; }
+    .hero h1 { font-size: 36px; margin-bottom: 12px; }
+    .hero p { font-size: 18px; color: #4b5563; line-height: 1.6; }
+    .cta { display: inline-block; margin-top: 24px; padding: 12px 24px; background: #0d6efd; color: #fff; border-radius: 6px; text-decoration: none; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>ClinicDesk</strong></div>
+    <div>
+      <a href="/login">Doctor Login</a>
+      <a href="/register">Register New Clinic</a>
+    </div>
+  </header>
+  <section class="hero">
+    <h1>Modern Front-Office &amp; Patient Workflow for Clinics</h1>
+    <p>Manage appointments, patient visits, prescriptions, and clinic operations from one place.</p>
+    <a class="cta" href="/login">Login to ClinicDesk</a>
+  </section>
+</body>
+</html>"""
+
+
 @app.route('/')
+def index():
+    if 'user' not in session or 'user_id' not in session:
+        return render_landing_page()
+    db = get_db()
+    uid = session['user_id']
+    clinic_info = get_clinic_info(uid)
+    clinic_name = clinic_info['clinic_name']
+    doctor_name = clinic_info['doctor_name']
+    clinic_slug = clinic_info['clinic_slug']
+    session['clinic_name'] = clinic_name
+    session['doctor_name'] = doctor_name
 @login_required
 def index():
     db = get_db()
