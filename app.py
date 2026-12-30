@@ -410,13 +410,46 @@ def clean_markdown_for_chart(text):
     return "\n".join(cleaned_lines).strip()
 
 
+def has_true_abnormal_finding(text):
+    """
+    Returns True only if text actually indicates an abnormal finding,
+    avoiding false positives on negated phrases like 'No acute osseous abnormality detected'.
+    """
+    if not text:
+        return False
+    s = str(text).strip()
+    upper_s = s.upper()
+    if "ABNORMAL" not in upper_s:
+        return False
+
+    # Strip leading 'ABNORMAL [...]:' or 'ABNORMAL:' wrapper if inspecting inner wording
+    inner = re.sub(r'^(?:⚠️\s*)?ABNORMAL(?:\s*\[[^\]]+\])?\s*:\s*', '', s, flags=re.IGNORECASE).strip()
+    # Remove common negated phrases that contain the word 'abnormal' / 'abnormality'
+    negation_patterns = [
+        r'\bno\s+(?:acute|obvious|significant|definite|focal|evident|osseous|visible|major)?\s*(?:[a-z]+\s+)?abnormal(?:ity|ities)?\b',
+        r'\bwithout\s+(?:any\s+)?(?:acute|significant|obvious)?\s*(?:[a-z]+\s+)?abnormal(?:ity|ities)?\b',
+        r'\bnil\s+abnormal(?:ity|ities)?\b',
+        r'\bnegative\s+for\s+abnormal(?:ity|ities)?\b',
+        r'\bfree\s+of\s+abnormal(?:ity|ities)?\b',
+        r'\bno\s+abnormality\s+detected\b',
+        r'\bunremarkable\b',
+    ]
+    cleaned_inner = inner
+    for pat in negation_patterns:
+        cleaned_inner = re.sub(pat, '', cleaned_inner, flags=re.IGNORECASE)
+
+    # If the word 'abnormal' still remains after stripping negated phrases, it's a real flag
+    return bool(re.search(r'\babnormal(?:ity|ities)?\b', cleaned_inner, flags=re.IGNORECASE))
+
+
 def build_report_abnormal_tag(report_label, ai_diag):
-    """Builds a distinct per-report abnormal or normal tag so each submitted report's status is shown separately."""
+    """Builds a distinct per-report abnormal or normal tag without false positives on negated wording."""
     clean_diag = (ai_diag or "Reviewed").strip()
-    if "ABNORMAL" in clean_diag.upper():
+    if has_true_abnormal_finding(clean_diag):
         detail = re.sub(r'^ABNORMAL\s*:\s*', '', clean_diag, flags=re.IGNORECASE).strip()
         return f"ABNORMAL [{report_label}]: {detail}"
-    return f"NORMAL [{report_label}]: {clean_diag}"
+    detail = re.sub(r'^ABNORMAL\s*:\s*', '', clean_diag, flags=re.IGNORECASE).strip()
+    return f"NORMAL [{report_label}]: {detail}"
 
 
 def render_diagnosis_badges(raw_diag):
@@ -429,10 +462,13 @@ def render_diagnosis_badges(raw_diag):
         if not p_clean:
             continue
         upper_p = p_clean.upper()
-        if 'ABNORMAL' in upper_p:
-            badges += f'<span class="badge bg-danger text-white me-1 mb-1">⚠️ {p_clean}</span>'
-        elif upper_p.startswith('NORMAL ['):
+        if upper_p.startswith('NORMAL ['):
             badges += f'<span class="badge bg-success-subtle text-success border border-success me-1 mb-1">✅ {p_clean}</span>'
+        elif has_true_abnormal_finding(p_clean):
+            badges += f'<span class="badge bg-danger text-white me-1 mb-1">⚠️ {p_clean}</span>'
+        elif upper_p.startswith('ABNORMAL ['):
+            fixed_label = re.sub(r'^ABNORMAL\s*\[', 'NORMAL [', p_clean, flags=re.IGNORECASE)
+            badges += f'<span class="badge bg-success-subtle text-success border border-success me-1 mb-1">✅ {fixed_label}</span>'
         else:
             badges += f'<span class="badge bg-info text-dark me-1 mb-1">{p_clean}</span>'
     return badges
@@ -463,11 +499,13 @@ def render_visit_notes_with_report_alerts(notes_text):
             formatted_lines = []
             for line in report_body.splitlines():
                 line_s = line.strip()
-                if "ABNORMAL" in line_s.upper():
+                if has_true_abnormal_finding(line_s) and "AI Preliminary Image Observation" not in line_s:
                     clean_ab = re.sub(r'^[•\-\*\s]*(?:⚠️\s*)?ABNORMAL\s*:\s*', '', line_s, flags=re.IGNORECASE).strip()
-                    if clean_ab and "AI Preliminary Image Observation" not in clean_ab:
+                    if clean_ab:
                         abnormal_lines.append(clean_ab)
                     formatted_lines.append(f'<div class="text-danger fw-semibold">{line}</div>')
+                elif "Verified by Radiologist" in line_s:
+                    formatted_lines.append(f'<div class="text-success fw-bold mb-1">{line}</div>')
                 else:
                     formatted_lines.append(f'<div>{line}</div>')
 
@@ -1564,7 +1602,6 @@ def quick_add_to_queue(patient_id):
         return redirect(url_for('index'))
 
 
-
 def render_landing_page():
     return """<!doctype html>
 <html lang="en">
@@ -1760,11 +1797,6 @@ def render_landing_page():
     </section>
   </main>
 
-  <footer>
-    <div class="container footer-inner">
-      <span>&copy; ClinicDesk</span>
-      <span><a href="/login" style="color:inherit;text-decoration:none;margin-right:14px;">Login</a><a href="/register" style="color:inherit;text-decoration:none;">Register</a></span>
-    </div>
   <footer>
     <div class="container footer-inner">
       <span>&copy; ClinicDesk &middot; support@hostlydesk.com &middot; +91 9810202447</span>
@@ -2909,7 +2941,8 @@ def patient_profile(patient_id):
                     </div>
                     {formatted_notes_html}
                     {rx_section}
-                    <div class="mt-3 pt-2 border-top d-flex justify-content-end">
+                    <div class="mt-3 pt-2 border-top d-flex justify-content-end flex-wrap gap-2">
+                        <a href="/visit/{v['id']}/edit-report" class="btn btn-sm btn-warning fw-semibold">✏️ Edit / Verify Report</a>
                         <a href="/visit/{v['id']}/add-report" class="btn btn-sm btn-outline-primary">➕ Add Another Report / Scan to This Visit</a>
                     </div>
                 </div>
@@ -2924,6 +2957,10 @@ def patient_profile(patient_id):
         if todays_visit else ""
     )
     new_visit_btn_class = "btn btn-outline-success w-100 mb-2" if todays_visit else "btn btn-success w-100 mb-2"
+    report_saved_banner = (
+        '<div class="alert alert-success py-2">✅ Report updated and synced with the patient share link!</div>'
+        if request.args.get('report_updated') == '1' else ''
+    )
 
     body = f"""
     <div class="row">
@@ -2952,6 +2989,7 @@ def patient_profile(patient_id):
         </div>
         <div class="col-md-8">
             <h4 class="mb-3">Consultation History, Prescriptions & Billing</h4>
+            {report_saved_banner}
             {visit_cards}
         </div>
     </div>
@@ -2962,6 +3000,97 @@ def patient_profile(patient_id):
             setTimeout(() => {{ document.getElementById("copyAlert").style.display = "none"; }}, 3000);
         }}
     </script>
+    """
+    return render_page(body)
+
+
+@app.route('/visit/<int:visit_id>/edit-report', methods=['GET', 'POST'])
+@login_required
+def edit_visit_report(visit_id):
+    """Lets the doctor/radiologist edit AI-generated findings, update status tags, and mark the report verified."""
+    db = get_db()
+    uid = session.get('user_id')
+    if not uid:
+        return redirect(url_for('logout'))
+
+    try:
+        v_res = db.table('visits').select('*, patients(id, name)').eq('id', visit_id).eq('user_id', uid).execute()
+        if not v_res.data:
+            return "Visit not found or unauthorized access.", 404
+        visit = v_res.data[0]
+        patient_info = visit.get('patients') or {}
+        patient_id = patient_info.get('id') or visit.get('patient_id')
+        patient_name = patient_info.get('name', 'Patient')
+    except Exception as e:
+        return f"<div style='padding:20px;font-family:sans-serif;'><h3>Database Error</h3><p>{str(e)}</p><a href='/'>Back to Dashboard</a></div>", 500
+
+    error = None
+    if request.method == 'POST':
+        updated_diag = (request.form.get('diagnosis_tags') or '').strip()
+        updated_notes = (request.form.get('notes') or '').strip()
+        mark_verified = request.form.get('mark_verified') == '1'
+
+        if mark_verified:
+            doctor_label = session.get('doctor_name', 'Radiologist')
+            verify_stamp = f"✅ [Verified by Radiologist / {doctor_label} on {date.today()}]"
+            if "[AI Preliminary Image Observation — Verify with Radiologist Report]" in updated_notes:
+                updated_notes = updated_notes.replace(
+                    "⚠️ [AI Preliminary Image Observation — Verify with Radiologist Report]",
+                    verify_stamp
+                ).replace(
+                    "[AI Preliminary Image Observation — Verify with Radiologist Report]",
+                    verify_stamp
+                )
+            elif "Verified by Radiologist" not in updated_notes:
+                updated_notes = f"{verify_stamp}\n\n{updated_notes}"
+
+        try:
+            db.table('visits').update({
+                "diagnosis_tags": updated_diag or "General Consultation",
+                "notes": updated_notes
+            }).eq('id', visit_id).eq('user_id', uid).execute()
+            return redirect(url_for('patient_profile', patient_id=patient_id, report_updated='1'))
+        except Exception as e:
+            error = f"Error saving edited report: {str(e)}"
+
+    current_diag = (visit.get('diagnosis_tags') or '').replace('"', '&quot;')
+    current_notes = (visit.get('notes') or '')
+    visit_date = str(visit.get('visit_date', visit.get('created_at', '')))[:10]
+
+    body = f"""
+    <div class="row justify-content-center">
+        <div class="col-md-9">
+            <div class="card shadow-sm border-warning p-4">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                    <h3 class="text-primary mb-0">✏️ Edit & Verify AI Report</h3>
+                    <span class="badge bg-warning text-dark">Radiologist Review Mode</span>
+                </div>
+                <p class="text-muted small mb-3">Patient: <strong>{patient_name}</strong> | Visit Date: <strong>{visit_date}</strong> — Any edits you save here automatically update the patient's share link and printed PDF.</p>
+                {f'<div class="alert alert-danger">{error}</div>' if error else ''}
+                <form method="POST">
+                    <div class="mb-3">
+                        <label class="form-label fw-semibold">Diagnosis / Status Badges</label>
+                        <input type="text" name="diagnosis_tags" value="{current_diag}" class="form-control" placeholder="e.g. NORMAL [MRI #1]: Unremarkable study">
+                        <div class="form-text">Tip: Start with <code>NORMAL [...]</code> or <code>ABNORMAL [...]</code> (separated by <code>|</code> for multiple reports).</div>
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label fw-semibold">Report Findings & Notes (Editable)</label>
+                        <textarea name="notes" class="form-control font-monospace" rows="16" required>{current_notes}</textarea>
+                    </div>
+                    <div class="form-check mb-3 p-3 bg-success-subtle border border-success rounded">
+                        <input class="form-check-input ms-0 me-2" type="checkbox" name="mark_verified" id="mark_verified" value="1" checked>
+                        <label class="form-check-label fw-semibold text-success" for="mark_verified">
+                            ✅ Mark as Verified by Radiologist ({session.get('doctor_name', 'Doctor')})
+                        </label>
+                    </div>
+                    <div class="d-flex gap-2">
+                        <a href="/patient/{patient_id}" class="btn btn-outline-secondary w-50">Cancel</a>
+                        <button type="submit" class="btn btn-success w-50 fw-semibold">💾 Save & Sign Off Report</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
     """
     return render_page(body)
 
