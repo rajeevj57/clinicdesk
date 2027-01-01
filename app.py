@@ -410,46 +410,13 @@ def clean_markdown_for_chart(text):
     return "\n".join(cleaned_lines).strip()
 
 
-def has_true_abnormal_finding(text):
-    """
-    Returns True only if text actually indicates an abnormal finding,
-    avoiding false positives on negated phrases like 'No acute osseous abnormality detected'.
-    """
-    if not text:
-        return False
-    s = str(text).strip()
-    upper_s = s.upper()
-    if "ABNORMAL" not in upper_s:
-        return False
-
-    # Strip leading 'ABNORMAL [...]:' or 'ABNORMAL:' wrapper if inspecting inner wording
-    inner = re.sub(r'^(?:⚠️\s*)?ABNORMAL(?:\s*\[[^\]]+\])?\s*:\s*', '', s, flags=re.IGNORECASE).strip()
-    # Remove common negated phrases that contain the word 'abnormal' / 'abnormality'
-    negation_patterns = [
-        r'\bno\s+(?:acute|obvious|significant|definite|focal|evident|osseous|visible|major)?\s*(?:[a-z]+\s+)?abnormal(?:ity|ities)?\b',
-        r'\bwithout\s+(?:any\s+)?(?:acute|significant|obvious)?\s*(?:[a-z]+\s+)?abnormal(?:ity|ities)?\b',
-        r'\bnil\s+abnormal(?:ity|ities)?\b',
-        r'\bnegative\s+for\s+abnormal(?:ity|ities)?\b',
-        r'\bfree\s+of\s+abnormal(?:ity|ities)?\b',
-        r'\bno\s+abnormality\s+detected\b',
-        r'\bunremarkable\b',
-    ]
-    cleaned_inner = inner
-    for pat in negation_patterns:
-        cleaned_inner = re.sub(pat, '', cleaned_inner, flags=re.IGNORECASE)
-
-    # If the word 'abnormal' still remains after stripping negated phrases, it's a real flag
-    return bool(re.search(r'\babnormal(?:ity|ities)?\b', cleaned_inner, flags=re.IGNORECASE))
-
-
 def build_report_abnormal_tag(report_label, ai_diag):
-    """Builds a distinct per-report abnormal or normal tag without false positives on negated wording."""
+    """Builds a distinct per-report abnormal or normal tag so each submitted report's status is shown separately."""
     clean_diag = (ai_diag or "Reviewed").strip()
-    if has_true_abnormal_finding(clean_diag):
+    if "ABNORMAL" in clean_diag.upper():
         detail = re.sub(r'^ABNORMAL\s*:\s*', '', clean_diag, flags=re.IGNORECASE).strip()
         return f"ABNORMAL [{report_label}]: {detail}"
-    detail = re.sub(r'^ABNORMAL\s*:\s*', '', clean_diag, flags=re.IGNORECASE).strip()
-    return f"NORMAL [{report_label}]: {detail}"
+    return f"NORMAL [{report_label}]: {clean_diag}"
 
 
 def render_diagnosis_badges(raw_diag):
@@ -462,13 +429,10 @@ def render_diagnosis_badges(raw_diag):
         if not p_clean:
             continue
         upper_p = p_clean.upper()
-        if upper_p.startswith('NORMAL ['):
-            badges += f'<span class="badge bg-success-subtle text-success border border-success me-1 mb-1">✅ {p_clean}</span>'
-        elif has_true_abnormal_finding(p_clean):
+        if 'ABNORMAL' in upper_p:
             badges += f'<span class="badge bg-danger text-white me-1 mb-1">⚠️ {p_clean}</span>'
-        elif upper_p.startswith('ABNORMAL ['):
-            fixed_label = re.sub(r'^ABNORMAL\s*\[', 'NORMAL [', p_clean, flags=re.IGNORECASE)
-            badges += f'<span class="badge bg-success-subtle text-success border border-success me-1 mb-1">✅ {fixed_label}</span>'
+        elif upper_p.startswith('NORMAL ['):
+            badges += f'<span class="badge bg-success-subtle text-success border border-success me-1 mb-1">✅ {p_clean}</span>'
         else:
             badges += f'<span class="badge bg-info text-dark me-1 mb-1">{p_clean}</span>'
     return badges
@@ -499,13 +463,11 @@ def render_visit_notes_with_report_alerts(notes_text):
             formatted_lines = []
             for line in report_body.splitlines():
                 line_s = line.strip()
-                if has_true_abnormal_finding(line_s) and "AI Preliminary Image Observation" not in line_s:
+                if "ABNORMAL" in line_s.upper():
                     clean_ab = re.sub(r'^[•\-\*\s]*(?:⚠️\s*)?ABNORMAL\s*:\s*', '', line_s, flags=re.IGNORECASE).strip()
-                    if clean_ab:
+                    if clean_ab and "AI Preliminary Image Observation" not in clean_ab:
                         abnormal_lines.append(clean_ab)
                     formatted_lines.append(f'<div class="text-danger fw-semibold">{line}</div>')
-                elif "Verified by Radiologist" in line_s:
-                    formatted_lines.append(f'<div class="text-success fw-bold mb-1">{line}</div>')
                 else:
                     formatted_lines.append(f'<div>{line}</div>')
 
@@ -562,7 +524,7 @@ def _call_gemini_multimodal(parts, timeout=90):
             }
         ]
     }
-    models_to_try = ["gemini-3.8-flash", "gemini-3.5-flash-lite"]
+    models_to_try = ["gemini-3.5-flash-lite"]
     errors = []
 
     for model_name in models_to_try:
@@ -580,6 +542,31 @@ def _call_gemini_multimodal(parts, timeout=90):
             time.sleep(1)
 
     return None, " | ".join(errors)
+
+def generate_hindi_patient_summary(diagnosis_tags, notes_text, doc_type="Report"):
+    """Generates a plain-language Hindi summary for patients (draft only)."""
+    source_text = (
+        f"Type: {doc_type}\n"
+        f"Summary: {diagnosis_tags or ''}\n"
+        f"Details:\n{(notes_text or '')[:3500]}"
+    )
+    parts = [{
+        "text": (
+            "आप एक सहायक मेडिकल कम्युनिकेशन सिस्टम हैं। नीचे दी गई रिपोर्ट/नोट्स के आधार पर "
+            "मरीज़ और परिवार के लिए सरल, शांत हिंदी में संक्षेप लिखें।\n"
+            "नियम:\n"
+            "1. कठिन मेडिकल शब्दों को सरल हिंदी में समझाएं (जहाँ ज़रूरी हो, ब्रैकेट में अंग्रेज़ी शब्द रखें)।\n"
+            "2. यदि कोई वैल्यू/फाइंडिंग असामान्य (Abnormal) दिखे, तो 'जांच के लिए ध्यान दें' में लिखें।\n"
+            "3. कोई नई दवा या अंतिम निदान न दें; अंत में लिखें: "
+            "'यह केवल समझने के लिए AI ड्राफ्ट है; अंतिम पुष्टि डॉक्टर/लैब से करें।'\n"
+            "4. 4-6 छोटे बुलेट्स में रखें।\n\n"
+            + source_text
+        )
+    }]
+    text, _ = _call_gemini_multimodal(parts, timeout=60)
+    if text:
+        return clean_markdown_for_chart(text)
+    return ""
 
 
 def extract_medical_file_with_ai(file_bytes, mime_type, document_type="Prescription"):
@@ -1204,15 +1191,13 @@ def signup():
         password = request.form.get('password', '')
 
         try:
-            response = supabase.auth.sign_up({
-                "email": email,
-                "password": password
-            })
+            response = supabase.auth.sign_up(email=email, password=password)
             if response.user:
                 user_id = str(response.user.id)
-                if response.session:
-                    session['access_token'] = response.session.access_token
-                    session['refresh_token'] = response.session.refresh_token
+                sess = getattr(response, 'session', response)
+                if sess and getattr(sess, 'access_token', None):
+                    session['access_token'] = sess.access_token
+                    session['refresh_token'] = sess.refresh_token
                 db = get_db()
                 db.table('clinics').insert({
                     "user_id": user_id,
@@ -1296,16 +1281,13 @@ def login():
         password = request.form.get('password')
 
         try:
-            response = supabase.auth.sign_in_with_password({
-                "email": email,
-                "password": password
-            })
+            response = supabase.auth.sign_in(email=email, password=password)
             if response.user:
                 user_id = str(response.user.id)
-                if response.session:
-                    session['access_token'] = response.session.access_token
-                    session['refresh_token'] = response.session.refresh_token
-                info = get_clinic_info(user_id)
+                sess = getattr(response, 'session', response)
+                if sess and getattr(sess, 'access_token', None):
+                    session['access_token'] = sess.access_token
+                session['refresh_token'] = sess.refresh_token
                 session['user'] = email
                 session['user_id'] = user_id
                 session['clinic_name'] = info['clinic_name']
@@ -1602,219 +1584,9 @@ def quick_add_to_queue(patient_id):
         return redirect(url_for('index'))
 
 
-def render_landing_page():
-    return """<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ClinicDesk | Modern Clinic &amp; Patient Operations</title>
-  <style>
-    :root {
-      --bg: #f6f9fc;
-      --surface: #ffffff;
-      --ink: #0f172a;
-      --muted: #475569;
-      --primary: #0d6efd;
-      --primary-dark: #0b5ed7;
-      --border: #e2e8f0;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: "Segoe UI", Arial, sans-serif;
-      background: var(--bg);
-      color: var(--ink);
-      line-height: 1.5;
-    }
-    .container { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
-    header {
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
-      position: sticky;
-      top: 0;
-    }
-    .nav {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      height: 68px;
-      gap: 16px;
-    }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-weight: 700;
-      font-size: 20px;
-      color: var(--ink);
-      text-decoration: none;
-    }
-    .brand-badge {
-      width: 34px;
-      height: 34px;
-      border-radius: 9px;
-      background: var(--primary);
-      color: #fff;
-      display: grid;
-      place-items: center;
-      font-size: 18px;
-    }
-    .nav-actions { display: flex; gap: 10px; align-items: center; }
-    .btn {
-      display: inline-block;
-      padding: 10px 18px;
-      border-radius: 8px;
-      text-decoration: none;
-      font-weight: 600;
-      font-size: 14px;
-    }
-    .btn-ghost { color: var(--ink); border: 1px solid var(--border); background: #fff; }
-    .btn-primary { background: var(--primary); color: #fff; }
-    .btn-primary:hover { background: var(--primary-dark); }
-    .hero {
-      padding: 64px 0 48px;
-      display: grid;
-      grid-template-columns: 1.25fr 0.9fr;
-      gap: 36px;
-      align-items: center;
-    }
-    .pill {
-      display: inline-block;
-      background: #e7f1ff;
-      color: var(--primary-dark);
-      font-weight: 600;
-      font-size: 12px;
-      padding: 6px 12px;
-      border-radius: 999px;
-      margin-bottom: 14px;
-    }
-    h1 { font-size: 42px; line-height: 1.15; margin: 0 0 14px; letter-spacing: -0.02em; }
-    .lead { font-size: 18px; color: var(--muted); margin: 0 0 24px; }
-    .hero-actions { display: flex; gap: 12px; flex-wrap: wrap; }
-    .preview-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 20px;
-      box-shadow: 0 14px 34px rgba(15, 23, 42, 0.06);
-    }
-    .preview-row {
-      display: flex;
-      justify-content: space-between;
-      padding: 12px 0;
-      border-bottom: 1px solid #f1f5f9;
-      font-size: 14px;
-    }
-    .preview-row:last-child { border-bottom: none; }
-    .tag {
-      background: #dcfce7;
-      color: #166534;
-      padding: 2px 9px;
-      border-radius: 999px;
-      font-size: 12px;
-      font-weight: 600;
-    }
-    .features {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 18px;
-      padding: 16px 0 64px;
-    }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 22px;
-    }
-    .card h3 { margin: 0 0 8px; font-size: 17px; }
-    .card p { margin: 0; color: var(--muted); font-size: 14px; }
-    footer {
-      border-top: 1px solid var(--border);
-      background: var(--surface);
-      padding: 22px 0;
-      color: var(--muted);
-      font-size: 13px;
-    }
-    .footer-inner { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
-    @media (max-width: 820px) {
-      .hero { grid-template-columns: 1fr; padding-top: 40px; }
-      .features { grid-template-columns: 1fr; }
-      h1 { font-size: 32px; }
-    }
-  </style>
-</head>
-<body>
-  <header>
-    <div class="container nav">
-      <a class="brand" href="/">
-        <span class="brand-badge">+</span>
-        <span>ClinicDesk</span>
-      </a>
-      <div class="nav-actions">
-        <a class="btn btn-ghost" href="/login">Doctor Login</a>
-        <a class="btn btn-primary" href="/register">Register New Clinic</a>
-      </div>
-    </div>
-  </header>
-
-  <main class="container">
-    <section class="hero">
-      <div>
-        <span class="pill">Clinic Front-Office &amp; EMR Platform</span>
-        <h1>Run appointments, visits, and records without desk chaos.</h1>
-        <p class="lead">
-          ClinicDesk keeps walk-in queues, doctor consultations, prescriptions, and report reviews
-          organized in one fast workspace.
-        </p>
-        <div class="hero-actions">
-          <a class="btn btn-primary" href="/login">Login to ClinicDesk</a>
-          <a class="btn btn-ghost" href="#features">Explore Features</a>
-        </div>
-      </div>
-
-      <div class="preview-card" aria-label="Sample clinic queue">
-        <div style="font-weight:700;margin-bottom:8px;">Today's Front Desk</div>
-        <div class="preview-row"><span>09:30 &middot; Aarav Mehta</span><span class="tag">In Consult</span></div>
-        <div class="preview-row"><span>09:45 &middot; Sunita Verma</span><span class="tag">Waiting</span></div>
-        <div class="preview-row"><span>10:00 &middot; Lab Report Review</span><span class="tag">Ready</span></div>
-      </div>
-    </section>
-
-    <section id="features" class="features">
-      <div class="card">
-        <h3>Queue &amp; Scheduling</h3>
-        <p>Track walk-ins, scheduled slots, and doctor handoffs without paper registers.</p>
-      </div>
-      <div class="card">
-        <h3>Visits &amp; Diagnostics</h3>
-        <p>Keep consultation notes, prescriptions, and X-ray or lab comparisons together.</p>
-      </div>
-      <div class="card">
-        <h3>Role-Based Access</h3>
-        <p>Separate doctor, front-desk, and clinic registration flows behind session auth.</p>
-      </div>
-    </section>
-  </main>
-
-  <footer>
-    <div class="container footer-inner">
-      <span>&copy; ClinicDesk &middot; support@hostlydesk.com &middot; +91 9810202447</span>
-      <span>
-        <a href="/login" style="color:inherit;text-decoration:none;margin-right:14px;">Login</a>
-        <a href="/register" style="color:inherit;text-decoration:none;">Register</a>
-      </span>
-    </div>
-  </footer>
-</body>
-</html>"""
-
-
 @app.route('/')
+@login_required
 def index():
-    if 'user' not in session or 'user_id' not in session:
-        return render_landing_page()
-    
     db = get_db()
     uid = session['user_id']
     clinic_info = get_clinic_info(uid)
@@ -2941,8 +2713,7 @@ def patient_profile(patient_id):
                     </div>
                     {formatted_notes_html}
                     {rx_section}
-                    <div class="mt-3 pt-2 border-top d-flex justify-content-end flex-wrap gap-2">
-                        <a href="/visit/{v['id']}/edit-report" class="btn btn-sm btn-warning fw-semibold">✏️ Edit / Verify Report</a>
+                    <div class="mt-3 pt-2 border-top d-flex justify-content-end">
                         <a href="/visit/{v['id']}/add-report" class="btn btn-sm btn-outline-primary">➕ Add Another Report / Scan to This Visit</a>
                     </div>
                 </div>
@@ -2957,10 +2728,6 @@ def patient_profile(patient_id):
         if todays_visit else ""
     )
     new_visit_btn_class = "btn btn-outline-success w-100 mb-2" if todays_visit else "btn btn-success w-100 mb-2"
-    report_saved_banner = (
-        '<div class="alert alert-success py-2">✅ Report updated and synced with the patient share link!</div>'
-        if request.args.get('report_updated') == '1' else ''
-    )
 
     body = f"""
     <div class="row">
@@ -2989,7 +2756,6 @@ def patient_profile(patient_id):
         </div>
         <div class="col-md-8">
             <h4 class="mb-3">Consultation History, Prescriptions & Billing</h4>
-            {report_saved_banner}
             {visit_cards}
         </div>
     </div>
@@ -3000,97 +2766,6 @@ def patient_profile(patient_id):
             setTimeout(() => {{ document.getElementById("copyAlert").style.display = "none"; }}, 3000);
         }}
     </script>
-    """
-    return render_page(body)
-
-
-@app.route('/visit/<int:visit_id>/edit-report', methods=['GET', 'POST'])
-@login_required
-def edit_visit_report(visit_id):
-    """Lets the doctor/radiologist edit AI-generated findings, update status tags, and mark the report verified."""
-    db = get_db()
-    uid = session.get('user_id')
-    if not uid:
-        return redirect(url_for('logout'))
-
-    try:
-        v_res = db.table('visits').select('*, patients(id, name)').eq('id', visit_id).eq('user_id', uid).execute()
-        if not v_res.data:
-            return "Visit not found or unauthorized access.", 404
-        visit = v_res.data[0]
-        patient_info = visit.get('patients') or {}
-        patient_id = patient_info.get('id') or visit.get('patient_id')
-        patient_name = patient_info.get('name', 'Patient')
-    except Exception as e:
-        return f"<div style='padding:20px;font-family:sans-serif;'><h3>Database Error</h3><p>{str(e)}</p><a href='/'>Back to Dashboard</a></div>", 500
-
-    error = None
-    if request.method == 'POST':
-        updated_diag = (request.form.get('diagnosis_tags') or '').strip()
-        updated_notes = (request.form.get('notes') or '').strip()
-        mark_verified = request.form.get('mark_verified') == '1'
-
-        if mark_verified:
-            doctor_label = session.get('doctor_name', 'Radiologist')
-            verify_stamp = f"✅ [Verified by Radiologist / {doctor_label} on {date.today()}]"
-            if "[AI Preliminary Image Observation — Verify with Radiologist Report]" in updated_notes:
-                updated_notes = updated_notes.replace(
-                    "⚠️ [AI Preliminary Image Observation — Verify with Radiologist Report]",
-                    verify_stamp
-                ).replace(
-                    "[AI Preliminary Image Observation — Verify with Radiologist Report]",
-                    verify_stamp
-                )
-            elif "Verified by Radiologist" not in updated_notes:
-                updated_notes = f"{verify_stamp}\n\n{updated_notes}"
-
-        try:
-            db.table('visits').update({
-                "diagnosis_tags": updated_diag or "General Consultation",
-                "notes": updated_notes
-            }).eq('id', visit_id).eq('user_id', uid).execute()
-            return redirect(url_for('patient_profile', patient_id=patient_id, report_updated='1'))
-        except Exception as e:
-            error = f"Error saving edited report: {str(e)}"
-
-    current_diag = (visit.get('diagnosis_tags') or '').replace('"', '&quot;')
-    current_notes = (visit.get('notes') or '')
-    visit_date = str(visit.get('visit_date', visit.get('created_at', '')))[:10]
-
-    body = f"""
-    <div class="row justify-content-center">
-        <div class="col-md-9">
-            <div class="card shadow-sm border-warning p-4">
-                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
-                    <h3 class="text-primary mb-0">✏️ Edit & Verify AI Report</h3>
-                    <span class="badge bg-warning text-dark">Radiologist Review Mode</span>
-                </div>
-                <p class="text-muted small mb-3">Patient: <strong>{patient_name}</strong> | Visit Date: <strong>{visit_date}</strong> — Any edits you save here automatically update the patient's share link and printed PDF.</p>
-                {f'<div class="alert alert-danger">{error}</div>' if error else ''}
-                <form method="POST">
-                    <div class="mb-3">
-                        <label class="form-label fw-semibold">Diagnosis / Status Badges</label>
-                        <input type="text" name="diagnosis_tags" value="{current_diag}" class="form-control" placeholder="e.g. NORMAL [MRI #1]: Unremarkable study">
-                        <div class="form-text">Tip: Start with <code>NORMAL [...]</code> or <code>ABNORMAL [...]</code> (separated by <code>|</code> for multiple reports).</div>
-                    </div>
-                    <div class="mb-3">
-                        <label class="form-label fw-semibold">Report Findings & Notes (Editable)</label>
-                        <textarea name="notes" class="form-control font-monospace" rows="16" required>{current_notes}</textarea>
-                    </div>
-                    <div class="form-check mb-3 p-3 bg-success-subtle border border-success rounded">
-                        <input class="form-check-input ms-0 me-2" type="checkbox" name="mark_verified" id="mark_verified" value="1" checked>
-                        <label class="form-check-label fw-semibold text-success" for="mark_verified">
-                            ✅ Mark as Verified by Radiologist ({session.get('doctor_name', 'Doctor')})
-                        </label>
-                    </div>
-                    <div class="d-flex gap-2">
-                        <a href="/patient/{patient_id}" class="btn btn-outline-secondary w-50">Cancel</a>
-                        <button type="submit" class="btn btn-success w-50 fw-semibold">💾 Save & Sign Off Report</button>
-                    </div>
-                </form>
-            </div>
-        </div>
-    </div>
     """
     return render_page(body)
 
@@ -3171,8 +2846,19 @@ def add_report_to_visit(visit_id):
                         appended_notes.append(cmp_notes)
                         if cmp_diag:
                             diag_segments.append(build_report_abnormal_tag("X-Ray vs Report Check", cmp_diag))
-
+                            
                 if appended_notes or diag_segments:
+                    hindi_summary = None
+                    if appended_notes:
+                        hindi_summary = generate_hindi_patient_summary(
+                            " | ".join(diag_segments) if diag_segments else existing_diag,
+                            "\n\n".join(appended_notes),
+                            document_type,
+                        )
+                    if hindi_summary:
+                        appended_notes.append(
+                            f"--- मरीज़ के लिए हिंदी सारांश (AI Draft) ---\n{hindi_summary}"
+                        )
                     joined_new = "\n\n".join(appended_notes)
                     updated_notes = f"{existing_notes}\n\n{joined_new}".strip() if existing_notes else joined_new
                     updated_diag = " | ".join(diag_segments) if diag_segments else (existing_diag or "General Consultation")
@@ -3278,6 +2964,8 @@ def public_patient_share(patient_id, token):
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title>Patient Medical Records - {patient['name']}</title>
         <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari:wght@400;600;700&display=swap" rel="stylesheet">
+        <style>body {{ font-family: 'Noto Sans Devanagari', system-ui, sans-serif; }}</style>
     </head>
     <body class="bg-light">
         <nav class="navbar navbar-dark bg-primary shadow-sm mb-4">
@@ -3393,6 +3081,29 @@ def print_patient_summary(patient_id):
     </body>
     </html>
     """
+    hindi_html = ""
+    try:
+        latest_visit = visits[0] if visits else {}
+        existing_notes = latest_visit.get("notes") or ""
+        diag_text = latest_visit.get("diagnosis_tags") or "General Consultation"
+        doc_type = latest_visit.get("doc_type") or "Visit Summary"
+        hindi_text = None
+        if "(AI Draft)" in existing_notes:
+            hindi_text = existing_notes.split("(AI Draft)", 1)[-1].strip()
+        elif existing_notes.strip():
+            hindi_text = generate_hindi_patient_summary(diag_text, existing_notes[:2000], doc_type)
+        if hindi_text:
+            hindi_html = (
+                '<div style="margin:20px auto;max-width:800px;padding:14px;'
+                'border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;">'
+                '<h4 style="margin:0 0 8px 0;">Hindi Patient Summary (AI Draft)</h4>'
+                f'<div style="white-space:pre-wrap;font-size:14px;">{hindi_text}</div></div>'
+            )
+    except Exception as e:
+        print("HINDI ERR:", repr(e))
+        hindi_html = ""
+    if hindi_html:
+        html = html.replace("</body>", f"{hindi_html}</body>", 1)
     return html
 
 
@@ -3527,6 +3238,15 @@ def log_visit(patient_id):
                         diag_segments.append(build_report_abnormal_tag("X-Ray vs Report Check", cmp_diag))
 
             if ai_summaries:
+                    hindi_summary = generate_hindi_patient_summary(
+                    " | ".join(diag_segments) if diag_segments else "General Consultation",
+                    "\n\n".join(ai_summaries),
+                    last_doc_type,
+                )
+            if hindi_summary:
+                ai_summaries.append(
+                    f"--- मरीज़ के लिए हिंदी सारांश (AI Draft) ---\n{hindi_summary}"
+                    )
                 combined_ai = "\n\n".join(ai_summaries)
                 notes = f"{notes}\n\n{combined_ai}" if notes else combined_ai
 
