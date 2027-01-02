@@ -440,8 +440,9 @@ def render_diagnosis_badges(raw_diag):
 
 def render_visit_notes_with_report_alerts(notes_text):
     """
-    Renders visit notes with per-report visual cards and separate abnormal/normal callouts
-    for every submitted report/scan so multi-report abnormalities are never buried together.
+    Renders visit notes with per-report visual cards.
+    Uses red 'Abnormal Finding' for lab reports and amber 'AI Review Observation'
+    for imaging scans (X-Ray, Ultrasound, MRI) so patients aren't alarmed before doctor review.
     """
     if not notes_text:
         return '<p class="mt-2 mb-2 text-muted">No notes recorded.</p>'
@@ -458,6 +459,7 @@ def render_visit_notes_with_report_alerts(notes_text):
         if header_match:
             report_title = header_match.group(1).strip()
             report_body = header_match.group(2).strip()
+            is_imaging = any(t in report_title for t in ("X-Ray", "Ultrasound", "MRI"))
 
             abnormal_lines = []
             formatted_lines = []
@@ -467,19 +469,29 @@ def render_visit_notes_with_report_alerts(notes_text):
                     clean_ab = re.sub(r'^[•\-\*\s]*(?:⚠️\s*)?ABNORMAL\s*:\s*', '', line_s, flags=re.IGNORECASE).strip()
                     if clean_ab and "AI Preliminary Image Observation" not in clean_ab:
                         abnormal_lines.append(clean_ab)
-                    formatted_lines.append(f'<div class="text-danger fw-semibold">{line}</div>')
+                    line_color = "text-warning-emphasis fw-semibold" if is_imaging else "text-danger fw-semibold"
+                    formatted_lines.append(f'<div class="{line_color}">{line}</div>')
                 else:
                     formatted_lines.append(f'<div>{line}</div>')
 
             if abnormal_lines:
                 ab_summary = "; ".join(abnormal_lines[:4])
-                status_banner = f"""
-                <div class="alert alert-danger py-1 px-2 mb-2 small fw-semibold">
-                    ⚠️ Abnormal Finding ({report_title}): {ab_summary}
-                </div>
-                """
-                border_cls = "border-danger"
-                header_cls = "bg-danger-subtle text-danger"
+                if is_imaging:
+                    status_banner = f"""
+                    <div class="alert alert-warning py-1 px-2 mb-2 small fw-semibold">
+                        🔎 AI Review Note ({report_title}): {ab_summary} — Verify with official radiologist report.
+                    </div>
+                    """
+                    border_cls = "border-warning"
+                    header_cls = "bg-warning-subtle text-dark"
+                else:
+                    status_banner = f"""
+                    <div class="alert alert-danger py-1 px-2 mb-2 small fw-semibold">
+                        ⚠️ Abnormal Finding ({report_title}): {ab_summary}
+                    </div>
+                    """
+                    border_cls = "border-danger"
+                    header_cls = "bg-danger-subtle text-danger"
             else:
                 status_banner = f"""
                 <div class="alert alert-success py-1 px-2 mb-2 small fw-semibold">
@@ -505,8 +517,7 @@ def render_visit_notes_with_report_alerts(notes_text):
             html_parts.append(f'<p class="mt-2 mb-2" style="white-space: pre-line;">{blk_s}</p>')
 
     return "".join(html_parts)
-
-
+    
 def _call_gemini_multimodal(parts, timeout=90):
     """Calls Gemini with a list of text/inline_data parts across fallback models."""
     api_key = get_active_gemini_key()
