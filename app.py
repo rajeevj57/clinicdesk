@@ -1277,17 +1277,24 @@ def login():
     reset = request.args.get('reset')
     next_url = request.args.get('next') or request.form.get('next') or ''
     if request.method == 'POST':
-        email = request.form.get('email')
-        password = request.form.get('password')
+        email = (request.form.get('email') or '').strip()
+        password = request.form.get('password') or ''
 
         try:
-            response = supabase.auth.sign_in(email=email, password=password)
-            if response.user:
-                user_id = str(response.user.id)
-                sess = getattr(response, 'session', response)
-                if sess and getattr(sess, 'access_token', None):
-                    session['access_token'] = sess.access_token
-                    session['refresh_token'] = sess.refresh_token
+            if hasattr(supabase.auth, "sign_in_with_password"):
+                response = supabase.auth.sign_in_with_password({"email": email, "password": password})
+            else:
+                response = supabase.auth.sign_in(email=email, password=password)
+
+            user = getattr(response, "user", None)
+            if user:
+                user_id = str(user.id)
+                sess = getattr(response, 'session', None)
+                if sess:
+                    if getattr(sess, 'access_token', None):
+                        session['access_token'] = sess.access_token
+                    if getattr(sess, 'refresh_token', None):
+                        session['refresh_token'] = sess.refresh_token
                 session['user'] = email
                 session['user_id'] = user_id
                 info = get_clinic_info(user_id)
@@ -1297,9 +1304,10 @@ def login():
                 if next_url and next_url.startswith('/'):
                     return redirect(next_url)
                 return redirect(url_for('index'))
-        except Exception:
-            error = "Invalid email or password. Please verify your credentials."
-
+            error = "Login failed: no user returned by Supabase."
+        except Exception as e:
+            print("LOGIN ERROR:", repr(e), flush=True)
+            error = f"Login failed: {e}"
     body = f"""
     <div class="row justify-content-center mt-5">
         <div class="col-md-5">
